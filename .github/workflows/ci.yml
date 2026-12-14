@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  unit-tests:
+    name: C++17 & Python Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run C++17 protocol helper tests
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror tests/test_protocol_helpers.cpp -o /tmp/test_protocol_helpers
+          /tmp/test_protocol_helpers
+
+      - name: Run Python tool unit tests
+        run: python3 -m unittest discover -s tests -v

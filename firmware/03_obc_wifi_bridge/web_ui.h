@@ -292,6 +292,22 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
       </div>
     </div>
 
+    <div class="card" id="zwiftCard">
+      <h2>Zwift Left-Puck Auto-Unlock (Optional) <span id="zwiftMeta" style="text-transform:none;font-weight:500">-</span></h2>
+      <div style="font-size:12px;color:var(--mut);margin-bottom:8px">
+        Optional: sign in with a free Zwift account so the bridge signs <code>0xFF 03</code> Left-puck D-Lock challenges directly over TLS. Only an OAuth refresh token is stored in NVS (password is never saved).
+      </div>
+      <div class="row" style="margin-top:0">
+        <input type="email" id="zwEmailInp" style="flex:1;min-width:160px" placeholder="Zwift Email">
+        <input type="password" id="zwPassInp" style="flex:1;min-width:160px" placeholder="Zwift Password">
+      </div>
+      <div class="row">
+        <button class="primary sm" onclick="zwiftLogin()">Sign In &amp; Unlock Left</button>
+        <button class="sm ghost" onclick="zwiftLogout()">Sign Out / Clear Token</button>
+        <span id="zwiftMsg" style="font-size:12px;color:var(--mut)"></span>
+      </div>
+    </div>
+
     <div class="card" id="otaCard">
       <h2>Firmware &amp; Browser OTA Update <span id="otaMeta" style="text-transform:none;font-weight:500">-</span></h2>
       <div class="row" style="margin-top:0">
@@ -335,9 +351,20 @@ let cfgInitialized = false;
 let liveMap = {};
 let liveHidMap = {};
 let lastSeenSeq = -1;
-let curFwVer = 'v1.1.1';
+let lastLiveSeq = 0;
+let statusInFlight = false;
+const flashUntil = new Array(16).fill(0);
+let curFwVer = 'v1.2.0';
 const OBC_NAME_MAP = Object.fromEntries(OBC_OPTS);
 const HID_NAME_MAP = Object.fromEntries(HID_OPTS);
+
+function escHtml(s){
+  return String(s == null ? '' : s)
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;');
+}
 
 function cmpSemver(a, b){
   const pa = String(a||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);
@@ -414,20 +441,28 @@ async function checkUpdates(){
 }
 
 function clickSvg(bit){
+  flashUntil[bit] = Date.now() + 240;
   const el = document.querySelector(`.cbtn[data-bit="${bit}"]`);
-  if(el){ el.classList.add('lit'); setTimeout(()=>el.classList.remove('lit'), 220); }
+  if(el){ el.classList.add('lit'); }
   post('/api/test_btn?bit=' + bit);
 }
 
 async function pollLive(){
   try{
-    const r = await fetch('/api/live');
+    const r = await fetch(`/api/live?since=${lastLiveSeq}`, {cache:'no-store'});
     const d = await r.json();
+    const now = Date.now();
+    if(d.seq < lastLiveSeq) lastLiveSeq = 0;
+    const pulse = (lastLiveSeq === 0) ? (d.lit || 0) : (d.pulse || 0);
+    const held = d.held || 0;
     document.getElementById('lLed').classList.toggle('on', !!d.l);
     document.getElementById('rLed').classList.toggle('on', !!d.r);
     const active = [];
     for(const [bit,label] of BITS){
-      const isLit = ((d.lit >> bit) & 1) === 1;
+      if(((pulse >> bit) & 1) === 1 || ((held >> bit) & 1) === 1){
+        flashUntil[bit] = now + 240;
+      }
+      const isLit = ((held >> bit) & 1) === 1 || now < flashUntil[bit];
       const el = document.querySelector(`.cbtn[data-bit="${bit}"]`);
       if(el) el.classList.toggle('lit', isLit);
       if(isLit){
@@ -439,12 +474,13 @@ async function pollLive(){
     const ro = document.getElementById('liveReadout');
     ro.textContent = active.length ? active.join(' | ') : 'Idle — press physical buttons or click to test';
     ro.style.color = active.length ? '#38bdf8' : '#8b98a5';
+    lastLiveSeq = d.seq || 0;
     if(lastSeenSeq !== -1 && d.seq !== lastSeenSeq){
       refresh();
     }
     lastSeenSeq = d.seq;
   }catch(err){}
-  finally{ setTimeout(pollLive, 120); }
+  finally{ setTimeout(pollLive, document.hidden ? 500 : 75); }
 }
 
 function buildMapTable(curMap, curHid){
@@ -571,6 +607,43 @@ async function clearWifi(){
   }catch(err){}
 }
 
+async function zwiftLogin(){
+  const email = document.getElementById('zwEmailInp').value.trim();
+  const pass = document.getElementById('zwPassInp').value;
+  const msg = document.getElementById('zwiftMsg');
+  if(!email || !pass){ msg.textContent = 'Enter email and password first.'; return; }
+  msg.textContent = 'Signing in to Zwift over TLS (may take a few seconds)...';
+  try{
+    const body = 'email=' + encodeURIComponent(email) + '&password=' + encodeURIComponent(pass);
+    const r = await fetch('/api/zwift_login', {
+      method: 'POST',
+      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body
+    });
+    const res = await r.json().catch(()=>({}));
+    if(r.ok && res.ok){
+      document.getElementById('zwPassInp').value = '';
+      msg.textContent = res.reset_left
+        ? 'Signed in! Rebooted Left (0x18) to unlock...'
+        : 'Signed in! Next Left connect will auto-unlock.';
+    }else{
+      msg.textContent = res.error || 'Sign-in failed.';
+    }
+  }catch(err){
+    msg.textContent = 'Sign-in network error.';
+  }
+}
+
+async function zwiftLogout(){
+  const msg = document.getElementById('zwiftMsg');
+  try{
+    const r = await fetch('/api/zwift_logout', {method:'POST'});
+    if(r.ok) msg.textContent = 'Cleared ESP32 token from NVS. Note: an already-unlocked Left puck stays unlocked for several hours until its hardware timer expires.';
+  }catch(err){
+    msg.textContent = 'Sign-out error.';
+  }
+}
+
 function uploadOta(){
   const inp = document.getElementById('otaFile');
   if(!inp.files.length){ alert('Select a compiled .bin firmware file first.'); return; }
@@ -605,8 +678,10 @@ function uploadOta(){
 }
 
 async function refresh(){
+  if(statusInFlight) return;
+  statusInFlight = true;
   try{
-    const r = await fetch('/api/status');
+    const r = await fetch('/api/status', {cache:'no-store'});
     const d = await r.json();
     const badge = document.getElementById('badge');
     if(d.wifi.ap_mode){
@@ -621,8 +696,31 @@ async function refresh(){
     }else{
       badge.className='pill bad'; badge.textContent='SCANNING BLE';
     }
-    curFwVer = d.fw_version || 'v1.1.1';
+    curFwVer = d.fw_version || 'v1.2.0';
     document.getElementById('fwBadge').textContent = curFwVer;
+    const zm = document.getElementById('zwiftMeta');
+    if(d.zwift){
+      const z = d.zwift;
+      if(z.auth_dead){
+        zm.textContent = 'Session expired — sign in again';
+        zm.style.color = '#f85149';
+      }else if(z.solving){
+        zm.textContent = 'Signing challenge...';
+        zm.style.color = '#d29922';
+      }else if(z.signed_in && z.solves_ok > 0){
+        zm.textContent = `Unlocked (${z.last_reply_len} B reply, ${z.last_solve_age_s}s ago)`;
+        zm.style.color = '#3fb950';
+      }else if(z.signed_in && z.last_error){
+        zm.textContent = `Signed in — ${z.last_error}`;
+        zm.style.color = '#d29922';
+      }else if(z.signed_in){
+        zm.textContent = z.ntp_synced ? 'Signed in — waiting for challenge' : 'Signed in — syncing clock...';
+        zm.style.color = '#3fb950';
+      }else{
+        zm.textContent = 'Not signed in (optional)';
+        zm.style.color = '';
+      }
+    }
     const apBan = document.getElementById('apBanner');
     apBan.style.display = d.wifi.ap_mode ? 'block' : 'none';
     const wifiCard = document.getElementById('wifiCard');
@@ -664,7 +762,7 @@ async function refresh(){
     document.getElementById('obcClients').innerHTML = !d.obc.enabled
       ? 'OpenBikeControl server off (Bluetooth HID mode active).'
       : (d.obc.clients.length
-          ? d.obc.clients.map(c=>`<code>${c.app_id} v${c.version}</code> from ${c.ip} (pings: ${c.pings})`).join('<br>')
+          ? d.obc.clients.map(c=>`<code>${escHtml(c.app_id)} v${escHtml(c.version)}</code> from ${escHtml(c.ip)} (pings: ${escHtml(c.pings)})`).join('<br>')
           : 'Waiting for OpenBikeControl app on port 36867...');
 
     buildMapTable(d.map, d.hid_map);
@@ -691,13 +789,14 @@ async function refresh(){
 
     const evBody = document.getElementById('evBody');
     evBody.innerHTML = d.events.map(e =>
-      `<tr><td>${e.seq}</td><td>${(e.ts_ms/1000).toFixed(1)}s</td><td><code>${e.src}</code></td>`+
-      `<td>${e.btn}</td><td><code>${e.act}</code></td><td>${e.pressed?'PRESS':'RELEASE'}</td></tr>`
+      `<tr><td>${escHtml(e.seq)}</td><td>${(e.ts_ms/1000).toFixed(1)}s</td><td><code>${escHtml(e.src)}</code></td>`+
+      `<td>${escHtml(e.btn)}</td><td><code>${escHtml(e.act)}</code></td><td>${e.pressed?'PRESS':'RELEASE'}</td></tr>`
     ).join('');
   }catch(err){}
+  finally{ statusInFlight = false; }
 }
 refresh();
-setInterval(refresh, 1000);
+setInterval(refresh, 1500);
 pollLive();
 </script>
 </body>

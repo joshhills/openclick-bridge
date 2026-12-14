@@ -20,6 +20,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Run unit tests
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror tests/test_protocol_helpers.cpp -o /tmp/test_protocol_helpers
+          /tmp/test_protocol_helpers
+          python3 -m unittest discover -s tests -v
+
       - name: Setup Arduino CLI
         uses: arduino/setup-arduino-cli@v2
 

@@ -152,3 +152,19 @@ See [docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md) for the distilled protocol 
 - **Probe E — Early `0100 <- 02 02` (`5:PRE_0202`) on Fresh `0x18` Boot:** Writing `02 02` (WNR) to `0100` immediately after `RideOn` elicited `[CHAR 0100] hex=[0A]` (`dt_conn=4.1 s`), confirming `0100` is active early in the session, yet `ff 03` (`len=85`, `f3_len=40`) still fired at `dt_conn=8.9 s`.
 - **Probe D/F — `RideOn`-Only + `10 s RideOn` Keep-Alive (`2:RIDEON_ONLY` + `ka=RIDEON`):** Skipping `ff 04 00` produced the same `85 B` (`f3_len=40`) challenge at `dt_conn=8.6 s`; `10 s RideOn` elicited `RideOn` echoes on `0004` + `30 B FF 05 00 FA 05` frames every 10 s, but Left's blue LED still went dark and `btn=0` at `dt_conn=94.8 s`.
 - **Conclusion:** Local BLE bypasses on a cold FW `1.2.0` Left puck (`0x0B`) are exhausted (`0x18` reboot has an unavoidable ~4.5 s physical MCU blackout). Right (`0x0A`) has zero D-Lock and stays alive indefinitely when Left is connected alongside it; Track 2 (`v1.2.0`) will add optional on-device Zwift D-Lock authentication (`/api/d-lock-service/device/authenticate`).
+
+---
+
+### Milestone 6 (`v1.2.0`): Optional On-Device Zwift D-Lock Auto-Unlock, Live UI Pulse Fix & Unit Tests
+- **On-Device Zwift D-Lock TLS Module (`firmware/03_obc_wifi_bridge/zwift_dlock.h`):**
+  - Pinned `Amazon Root CA 1` root certificate (`WiFiClientSecure::setCACert`) + SNTP `configTime(...)` verification (`ntp_synced`).
+  - Dedicated 12 KB stack FreeRTOS worker (`zwiftTls` on Core 0) handling Keycloak OAuth (`secure.zwift.com`, `client_id="Zwift Game Client"`) and binary protobuf challenge signing (`us-or-rly101.zwift.com/api/d-lock-service/device/authenticate`), storing only `refresh_token` (`zwift_rt`) in NVS and zeroing password buffers immediately.
+  - Wired `RideOn 02 03` -> `00 08 00` -> `00 08 10` activation on `LEFT (0x0B)` when signed in, `ff 03` -> `ff 04 00 <signed reply>` via `loop()`, and `RideOn` keep-alives (preventing empty `ff 04 00` races).
+  - Added `/api/zwift_login`, `/api/zwift_logout`, `"zwift":{...}` telemetry in `/api/status`, and **Zwift Left-Puck Auto-Unlock (Optional)** card in `web_ui.h`.
+- **Live Board Verification (`v1.2.0`):**
+  - Compiled cleanly (`1,370,478` B / `67%` of 2 MB OTA slot, `60,536` B DRAM / `18%`), booted with `free_heap=153 KB` (`146 KB` under active Dual-BLE + HID + OBC).
+  - Signed in via browser UI -> ESP32 solved `ff 03` on the first try with a **23-byte signed reply** -> `LEFT (0x0B)` stayed continuously unlocked (`uptime_s=308s`, `resets=0`) alongside `RIGHT (0x0A)` (`uptime_s=153s`, `254` dual-puck events, `deduped=86`), with `Sign Out / Clear Token` verified.
+- **Set-and-Forget Polish, Live Controller View Fix & Tests:**
+  - Extracted pure C++17 protocol logic into `firmware/03_obc_wifi_bridge/protocol_helpers.h` (`ocbDecodeVarint`, `ocbExtractChallengeF3Len`, `ocbAllowedMaskForSlot`, `ocbIsValidRepoSlug`, `ocbIsPlaceholderWifiSsid`, `ocbUrlEncode`, `ocbJsonExtractString`, `ocbJsonExtractInt64`, `ocbIsAuthRejectionCode`, `ocbComputePulseMask`).
+  - Fixed Live Controller View missing rapid taps by upgrading `/api/live?since=<seq>` to latch `PRESS` transitions (`pulse` bitmask + `240 ms` browser `flashUntil[bit]` window, `75 ms` active / `500 ms` background polling, `since > g_eventSeq` reboot guard, and `statusInFlight` guard).
+  - Added `tests/test_protocol_helpers.cpp` (compiled with `-Wall -Wextra -Werror`), `tests/test_mock_obc_client.py` (6 `unittest` cases), and GitHub Actions CI (`.github/workflows/ci.yml` + unit test gate in `.github/workflows/release.yml`).

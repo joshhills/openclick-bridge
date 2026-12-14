@@ -1,11 +1,12 @@
 /*
- * Milestone 5 (v1.1.1): OpenClick Bridge (Universal Dual-BLE + OBC + BLE HID + OTA)
+ * Milestone 6 (v1.2.0): OpenClick Bridge (Universal Dual-BLE + Zwift D-Lock + OBC + HID + OTA)
  * Target: Any ESP32-S3 board (>=4MB Flash, e.g. Waveshare ESP32-S3-Zero, DevKitC, XIAO)
  * Partition Scheme: No FS 4MB (2MB APP x2: app0 / app1 OTA)
  *
  * Independent open-source Universal OpenBikeControl & BLE HID Keyboard Bridge:
  *   - Two independent NimBLE 2.6.0 client slots (Slot 0 = Left 0x0B, Slot 1 = Right 0x0A)
  *     with per-puck bitmask ownership (0x0F0F Left, 0xF0F0 Right) when both connected.
+ *   - Optional on-device Zwift D-Lock auto-unlock (NVS refresh token + Amazon Root CA 1 TLS).
  *   - Duty-cycled background scan (2.0 s burst every 8.0 s) when 1 of 2 slots is empty.
  *   - Universal Output Modes (NVS-persisted): OpenBikeControl (Wi-Fi), Bluetooth Keyboard
  *     (BLE HID via NimBLEHIDDevice), or Both simultaneously.
@@ -30,8 +31,10 @@
 #include <string>
 
 #include "secrets.h"
+#include "protocol_helpers.h"
+#include "zwift_dlock.h"
 
-static constexpr const char* FW_VERSION = "v1.1.1";
+static constexpr const char* FW_VERSION = "v1.2.0";
 
 // ---------------- Hardware & Protocol Constants ----------------
 static constexpr uint16_t ZWIFT_MFR_ID        = 0x094A;
@@ -78,6 +81,9 @@ static const NimBLEUUID CHR_SYNC_RX("00000003-19ca-4651-86e5-fa29dcdd09d1");
 static const NimBLEUUID CHR_SYNC_TX("00000004-19ca-4651-86e5-fa29dcdd09d1");
 
 static const uint8_t RIDE_ON_BYTES[6]        = {'R', 'i', 'd', 'e', 'O', 'n'};
+static const uint8_t RIDE_ON_0203_BYTES[8]   = {'R', 'i', 'd', 'e', 'O', 'n', 0x02, 0x03};
+static const uint8_t CMD_000800[3]           = {0x00, 0x08, 0x00};
+static const uint8_t CMD_000810[3]           = {0x00, 0x08, 0x10};
 static const uint8_t POST_HANDSHAKE_BYTES[3] = {0xFF, 0x04, 0x00};
 static const uint8_t POD_RESET_BYTE[1]       = {0x18};
 
@@ -273,6 +279,7 @@ struct EventLogEntry {
     char     puckBtn[16];
     char     obcAction[16];
     bool     pressed;
+    uint8_t  btnBit;        // 0..15 or 0xFF if unmapped virtual action
 };
 
 // ---------------- Globals ----------------
@@ -579,11 +586,12 @@ static size_t activeOutputClientCount() {
     return n;
 }
 
-static void pushEvent(const char* src, const char* puckBtn, const char* obcAct, bool pressed) {
+static void pushEvent(const char* src, const char* puckBtn, const char* obcAct, bool pressed, uint8_t btnBit = 0xFF) {
     EventLogEntry& e = g_events[g_eventHead];
     e.seq     = ++g_eventSeq;
     e.tsMs    = millis();
     e.pressed = pressed;
+    e.btnBit  = btnBit;
     strncpy(e.source, src, sizeof(e.source) - 1);
     e.source[sizeof(e.source) - 1] = '\0';
     strncpy(e.puckBtn, puckBtn, sizeof(e.puckBtn) - 1);
@@ -664,20 +672,7 @@ static void resetDefaultMap() {
 }
 
 static bool isValidRepoSlug(const String& s) {
-    if (s.length() < 3 || s.length() >= sizeof(g_ghRepo)) return false;
-    int slashIdx = -1;
-    for (unsigned int i = 0; i < s.length(); ++i) {
-        char c = s[i];
-        if (c == '/') {
-            if (slashIdx >= 0 || i == 0 || i == s.length() - 1) return false;
-            slashIdx = (int)i;
-        } else {
-            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
-            if (!ok) return false;
-        }
-    }
-    return slashIdx > 0;
+    return s.length() < sizeof(g_ghRepo) && ocbIsValidRepoSlug(s.c_str());
 }
 
 static void applyPreset(const String& preset) {
@@ -735,7 +730,7 @@ static void applyPreset(const String& preset) {
 }
 
 static bool isPlaceholderWifiSsid(const char* s) {
-    return !s || s[0] == '\0' || strcmp(s, "YOUR_WIFI_SSID") == 0;
+    return ocbIsPlaceholderWifiSsid(s);
 }
 
 static void saveWifiCredentials(const char* ssid, const char* pass) {
@@ -1302,19 +1297,7 @@ static void onAsyncSlot1(NimBLERemoteCharacteristic* /*c*/, uint8_t* d, size_t l
 static void onSyncTxSlot1(NimBLERemoteCharacteristic* /*c*/, uint8_t* d, size_t l, bool /*n*/) { enqueueNotify(1, 4, d, l); }
 
 static bool decodeVarint(const uint8_t* buf, size_t len, size_t offset, uint64_t* outVal) {
-    uint64_t val = 0;
-    uint8_t shift = 0;
-    for (size_t i = offset; i < len; ++i) {
-        uint8_t b = buf[i];
-        val |= (uint64_t)(b & 0x7F) << shift;
-        if ((b & 0x80) == 0) {
-            *outVal = val;
-            return true;
-        }
-        shift += 7;
-        if (shift > 63) return false;
-    }
-    return false;
+    return ocbDecodeVarint(buf, len, offset, outVal);
 }
 
 static bool otherSlotHoldsBit(uint8_t srcSlot, uint8_t bit) {
@@ -1352,7 +1335,7 @@ static bool emitButtonEdge(uint8_t slotIdx, uint8_t bit, bool pressed, uint32_t 
                   pressed ? "PRESS" : "RELEASE",
                   buttonName(bit), obcActionName(obcId), hidActionName(hidId));
 
-    pushEvent(srcTag, buttonName(bit), actStr, pressed);
+    pushEvent(srcTag, buttonName(bit), actStr, pressed, bit);
     if (obcEnabled() && obcId != OBC_NONE && *pairCount < 16) {
         pairs[(*pairCount) * 2]     = obcId;
         pairs[(*pairCount) * 2 + 1] = pressed ? 0x01 : 0x00;
@@ -1411,10 +1394,7 @@ static void handleBleFrame(const RxFrame& f) {
         p.lastBtnAtMs = f.tsMs;
         uint16_t changed = mask ^ p.prevMask;
         bool bothConnected = (g_pucks[0].state == BleState::CONNECTED && g_pucks[1].state == BleState::CONNECTED);
-        uint16_t allowedBits = 0xFFFF;
-        if (bothConnected) {
-            allowedBits = (p.slotIdx == 0) ? LEFT_PUCK_BITS : RIGHT_PUCK_BITS;
-        }
+        uint16_t allowedBits = ocbAllowedMaskForSlot(p.slotIdx, bothConnected);
 
         uint8_t pairs[32];
         size_t pairCount = 0;
@@ -1462,8 +1442,14 @@ static void handleBleFrame(const RxFrame& f) {
     if (d[0] == 0xFF && len >= 2) {
         if (d[1] == 0x03) {
             p.challengesSeen++;
-            Serial.printf("[%8lu ms] [BLE-%s] [CHALLENGE] ch=%u len=%u (ignored)\n",
-                          (unsigned long)f.tsMs, p.sideName, (unsigned)f.charTag, (unsigned)len);
+            if (p.slotIdx == 0 && len >= 4 && zwiftReady() && WiFi.status() == WL_CONNECTED) {
+                zwiftQueueChallenge(d + 3, len - 3);
+                Serial.printf("[%8lu ms] [BLE-%s] [CHALLENGE] ch=%u len=%u -> queued for Zwift D-Lock\n",
+                              (unsigned long)f.tsMs, p.sideName, (unsigned)f.charTag, (unsigned)len);
+            } else {
+                Serial.printf("[%8lu ms] [BLE-%s] [CHALLENGE] ch=%u len=%u (ignored)\n",
+                              (unsigned long)f.tsMs, p.sideName, (unsigned)f.charTag, (unsigned)len);
+            }
             return;
         }
         if (len == 5 && d[1] == 0x05 && d[2] == 0x00 && d[3] == 0xEA && d[4] == 0x05) {
@@ -1726,9 +1712,19 @@ static bool connectAndHandshakeSlot(PuckSlot& p) {
     auto cbAsync  = (p.slotIdx == 0) ? onAsyncSlot0 : onAsyncSlot1;
     auto cbSyncTx = (p.slotIdx == 0) ? onSyncTxSlot0 : onSyncTxSlot1;
 
+    if (p.slotIdx == 0) {
+        uint8_t discardBuf[72];
+        size_t  discardLen = 0;
+        zwiftTakePendingReply(discardBuf, sizeof(discardBuf), &discardLen);
+    }
+
+    bool useZwiftUnlock  = (p.slotIdx == 0 && zwiftReady());
+    const uint8_t* hsBuf = useZwiftUnlock ? RIDE_ON_0203_BYTES : RIDE_ON_BYTES;
+    size_t         hsLen = useZwiftUnlock ? sizeof(RIDE_ON_0203_BYTES) : sizeof(RIDE_ON_BYTES);
+
     if (!chrAsync->subscribe(true, cbAsync, true) ||
         !chrSyncTx->subscribe(false, cbSyncTx, true) ||
-        !chrSyncRx->writeValue(RIDE_ON_BYTES, sizeof(RIDE_ON_BYTES), false)) {
+        !chrSyncRx->writeValue(hsBuf, hsLen, false)) {
         p.pendingAutoResetReconnect = false;
         p.fastReconnectUntilMs      = 0;
         return false;
@@ -1752,7 +1748,16 @@ static bool connectAndHandshakeSlot(PuckSlot& p) {
         return false;
     }
 
-    if (!chrSyncRx->writeValue(POST_HANDSHAKE_BYTES, sizeof(POST_HANDSHAKE_BYTES), false)) return false;
+    if (useZwiftUnlock) {
+        delay(80);
+        if (!chrSyncRx->writeValue(CMD_000800, sizeof(CMD_000800), false)) return false;
+        delay(80);
+        if (!chrSyncRx->writeValue(CMD_000810, sizeof(CMD_000810), false)) return false;
+        Serial.printf("[%8lu ms] [BLE-L] Activated with Zwift trio (awaiting ff 03 unlock)\n",
+                      (unsigned long)millis());
+    } else {
+        if (!chrSyncRx->writeValue(POST_HANDSHAKE_BYTES, sizeof(POST_HANDSHAKE_BYTES), false)) return false;
+    }
 
     p.connectedAtMs   = millis();
     p.lastKeepAliveMs = p.connectedAtMs;
@@ -1964,21 +1969,39 @@ static void handleHttpRoot() {
 }
 
 static void handleHttpLive() {
-    uint32_t nowMs = millis();
-    uint16_t heldMask = 0;
-    uint16_t litMask  = 0;
+    uint32_t nowMs    = millis();
+    uint32_t sinceSeq = g_httpServer.hasArg("since") ? (uint32_t)g_httpServer.arg("since").toInt() : 0;
+    if (sinceSeq > g_eventSeq) {
+        sinceSeq = 0;  // Recover cleanly if ESP32 rebooted while browser tab stayed open
+    }
+
+    uint16_t heldMask  = 0;
+    uint16_t pulseMask = 0;
     for (uint8_t b = 0; b < 16; ++b) {
         if (g_emittedPressed[b]) {
             heldMask |= (uint16_t)(1U << b);
-            litMask  |= (uint16_t)(1U << b);
-        } else if (g_lastEmitPressMs[b] != 0 && (nowMs - g_lastEmitPressMs[b]) < 220) {
-            litMask |= (uint16_t)(1U << b);
+        } else if (sinceSeq == 0 && g_lastEmitPressMs[b] != 0 && (nowMs - g_lastEmitPressMs[b]) < 220) {
+            pulseMask |= (uint16_t)(1U << b);
         }
     }
-    char buf[96];
+    if (sinceSeq > 0 && g_eventCount > 0) {
+        uint32_t seqs[MAX_EVENT_LOG];
+        uint8_t  bits[MAX_EVENT_LOG];
+        bool     pressed[MAX_EVENT_LOG];
+        for (size_t i = 0; i < g_eventCount; ++i) {
+            seqs[i]    = g_events[i].seq;
+            bits[i]    = g_events[i].btnBit;
+            pressed[i] = g_events[i].pressed;
+        }
+        pulseMask |= ocbComputePulseMask(seqs, bits, pressed, g_eventCount, sinceSeq);
+    }
+
+    uint16_t litMask = heldMask | pulseMask;
+    char buf[120];
     snprintf(buf, sizeof(buf),
-             "{\"held\":%u,\"lit\":%u,\"l\":%u,\"r\":%u,\"seq\":%lu}",
+             "{\"held\":%u,\"pulse\":%u,\"lit\":%u,\"l\":%u,\"r\":%u,\"seq\":%lu}",
              (unsigned)heldMask,
+             (unsigned)pulseMask,
              (unsigned)litMask,
              (g_pucks[0].state == BleState::CONNECTED) ? 1U : 0U,
              (g_pucks[1].state == BleState::CONNECTED) ? 1U : 0U,
@@ -1997,7 +2020,7 @@ static void handleHttpStatus() {
     }
 
     String j;
-    j.reserve(3200);
+    j.reserve(3800);
     j += "{\"device_id\":\"";
     jsonEscapeAppend(j, g_deviceId);
     j += "\",\"fw_version\":\"";
@@ -2109,6 +2132,30 @@ static void handleHttpStatus() {
     j += "\",\"packets_sent\":";
     j += String(g_hidPacketsSent);
     j += "}";
+
+    ZwiftStatusSnapshot zw = zwiftGetStatus();
+    uint32_t zwAgeS = (zw.lastSolveMs > 0 && nowMs >= zw.lastSolveMs) ? ((nowMs - zw.lastSolveMs) / 1000) : 0;
+    j += ",\"zwift\":{\"signed_in\":";
+    j += (zw.signedIn ? "true" : "false");
+    j += ",\"auth_dead\":";
+    j += (zw.authDead ? "true" : "false");
+    j += ",\"solving\":";
+    j += (zw.solving ? "true" : "false");
+    j += ",\"ntp_synced\":";
+    j += (zw.ntpSynced ? "true" : "false");
+    j += ",\"solves_ok\":";
+    j += String((unsigned long)zw.solvesOk);
+    j += ",\"solves_fail\":";
+    j += String((unsigned long)zw.solvesFail);
+    j += ",\"last_http\":";
+    j += String(zw.lastHttp);
+    j += ",\"last_reply_len\":";
+    j += String((unsigned)zw.lastReplyLen);
+    j += ",\"last_solve_age_s\":";
+    j += String((unsigned long)zwAgeS);
+    j += ",\"last_error\":\"";
+    jsonEscapeAppend(j, zw.lastError);
+    j += "\"}";
 
     j += ",\"map\":{";
     const uint8_t shownBits[10] = {12, 8, 0, 2, 1, 3, 4, 5, 6, 7};
@@ -2254,6 +2301,7 @@ static void handleHttpConfig() {
 static void handleHttpTestBtn() {
     uint8_t obcId  = OBC_NONE;
     uint8_t hidId  = HID_ACT_NONE;
+    uint8_t btnBit = 0xFF;
     const char* btnLbl = "VIRTUAL";
 
     if (g_httpServer.hasArg("bit")) {
@@ -2262,9 +2310,10 @@ static void handleHttpTestBtn() {
             g_httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid bit\"}");
             return;
         }
+        btnBit = (uint8_t)b;
         obcId  = g_btnMap[b];
         hidId  = g_hidMap[b];
-        btnLbl = buttonName((uint8_t)b);
+        btnLbl = buttonName(btnBit);
     } else if (g_httpServer.hasArg("obc")) {
         int id = g_httpServer.arg("obc").toInt();
         if (id <= 0 || id > 255 || !isValidObcAction((uint8_t)id)) {
@@ -2286,7 +2335,7 @@ static void handleHttpTestBtn() {
         uint8_t pressPair[2] = {obcId, 0x01};
         broadcastObcButtons(pressPair, 1);
     }
-    pushEvent("WEB", btnLbl, actLbl, true);
+    pushEvent("WEB", btnLbl, actLbl, true, btnBit);
 
     if (hidEnabled() && hidId != HID_ACT_NONE) {
         sendHidSingleTap(hidId);
@@ -2298,7 +2347,7 @@ static void handleHttpTestBtn() {
         uint8_t relPair[2] = {obcId, 0x00};
         broadcastObcButtons(relPair, 1);
     }
-    pushEvent("WEB", btnLbl, actLbl, false);
+    pushEvent("WEB", btnLbl, actLbl, false, btnBit);
 
     Serial.printf("[%8lu ms] [WEB] Virtual %-10s -> OBC:%s HID:%s\n",
                   (unsigned long)millis(), btnLbl, obcActionName(obcId), hidActionName(hidId));
@@ -2404,6 +2453,59 @@ static void handleHttpWifiConfig() {
     ESP.restart();
 }
 
+static void handleHttpZwiftLogin() {
+    String email = g_httpServer.hasArg("email") ? g_httpServer.arg("email") : "";
+    String pass  = g_httpServer.hasArg("password") ? g_httpServer.arg("password") : "";
+    email.trim();
+
+    if (email.length() == 0 || pass.length() == 0) {
+        zwiftWipeString(pass);
+        g_httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"Email and password required\"}");
+        return;
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+        zwiftWipeString(pass);
+        g_httpServer.send(503, "application/json", "{\"ok\":false,\"error\":\"Wi-Fi must be connected first\"}");
+        return;
+    }
+
+    char errBuf[64] = "";
+    bool ok = zwiftLoginSync(email, pass, errBuf, sizeof(errBuf));
+    zwiftWipeString(email);
+    zwiftWipeString(pass);
+
+    if (!ok) {
+        String j = "{\"ok\":false,\"error\":\"";
+        jsonEscapeAppend(j, errBuf[0] ? errBuf : "Zwift login failed");
+        j += "\"}";
+        g_httpServer.send(401, "application/json", j);
+        return;
+    }
+
+    bool resetLeft = false;
+    PuckSlot& left = g_pucks[0];
+    if (left.state == BleState::CONNECTED && left.chrSyncRx) {
+        if (left.chrSyncRx->writeValue(POD_RESET_BYTE, sizeof(POD_RESET_BYTE), false)) {
+            uint32_t nowMs = millis();
+            left.lastResetSentMs           = nowMs;
+            left.pendingAutoResetReconnect = true;
+            left.fastReconnectUntilMs      = nowMs + FAST_RECONNECT_TIMEOUT_MS;
+            left.autoResetsSent++;
+            resetLeft = true;
+            Serial.printf("[%8lu ms] [ZWIFT] Rebooting Left (0x18) to trigger fresh D-Lock unlock\n",
+                          (unsigned long)nowMs);
+        }
+    }
+
+    String resp = String("{\"ok\":true,\"reset_left\":") + (resetLeft ? "true" : "false") + "}";
+    g_httpServer.send(200, "application/json", resp);
+}
+
+static void handleHttpZwiftLogout() {
+    zwiftClearSession();
+    g_httpServer.send(200, "application/json", "{\"ok\":true}");
+}
+
 static void handleHttpOtaUpload() {
     HTTPUpload& upload = g_httpServer.upload();
     if (upload.status == UPLOAD_FILE_START) {
@@ -2465,6 +2567,8 @@ static void ensureHttpServerStarted() {
     g_httpServer.on("/api/status", HTTP_GET, handleHttpStatus);
     g_httpServer.on("/api/config", HTTP_POST, handleHttpConfig);
     g_httpServer.on("/api/wifi", HTTP_POST, handleHttpWifiConfig);
+    g_httpServer.on("/api/zwift_login", HTTP_POST, handleHttpZwiftLogin);
+    g_httpServer.on("/api/zwift_logout", HTTP_POST, handleHttpZwiftLogout);
     g_httpServer.on("/api/test_btn", HTTP_POST, handleHttpTestBtn);
     g_httpServer.on("/api/ble_reconnect", HTTP_POST, handleHttpBleReconnect);
     g_httpServer.on("/api/ble_sleep", HTTP_POST, handleHttpBleSleep);
@@ -2536,6 +2640,9 @@ static void startNetworkServicesIfReady() {
     ensureHttpServerStarted();
     Serial.printf("[%8lu ms] [HTTP] Web UI listening on http://%s/ (http://openclick-bridge.local/)\n",
                   (unsigned long)millis(), WiFi.localIP().toString().c_str());
+
+    configTime(0, 0, "pool.ntp.org", "time.cloudflare.com", "time.google.com");
+    Serial.println("[NTP] SNTP time sync started for Zwift TLS verification");
 
     g_netServicesReady = true;
 }
@@ -2616,6 +2723,7 @@ void setup() {
 
     // NimBLE setup (skip during SoftAP provisioning to conserve RAM and avoid 2.4 GHz AP interference)
     if (!g_apModeActive) {
+        zwiftInit();
         NimBLEDevice::init(hidEnabled() ? "OpenClick Keyboard" : "");
         NimBLEDevice::setPower(9);
 
@@ -2743,6 +2851,17 @@ void loop() {
     bool hidPairing = isHidPairingPauseActive(nowMs);
     drainBleQueue();
 
+    uint8_t dlockReply[3 + ZWIFT_MAX_REPLY_BODY];
+    size_t  dlockReplyLen = 0;
+    if (zwiftTakePendingReply(dlockReply, sizeof(dlockReply), &dlockReplyLen) && dlockReplyLen > 0) {
+        PuckSlot& left = g_pucks[0];
+        if (left.state == BleState::CONNECTED && left.chrSyncRx) {
+            bool ok = left.chrSyncRx->writeValue(dlockReply, dlockReplyLen, false);
+            Serial.printf("[%8lu ms] [BLE-L] [UNLOCK] Wrote D-Lock reply (%u B) -> 0003 ok=%d\n",
+                          (unsigned long)nowMs, (unsigned)dlockReplyLen, ok ? 1 : 0);
+        }
+    }
+
     if (!g_blePaused) {
         for (size_t i = 0; i < 2; ++i) {
             PuckSlot& p = g_pucks[i];
@@ -2777,7 +2896,9 @@ void loop() {
                     }
                     if (g_kaEnabled && (nowMs - p.lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS)) {
                         p.lastKeepAliveMs = nowMs;
-                        if (p.chrSyncRx && p.chrSyncRx->writeValue(POST_HANDSHAKE_BYTES, sizeof(POST_HANDSHAKE_BYTES), false)) {
+                        const uint8_t* kaBytes = (i == 0 && zwiftReady()) ? RIDE_ON_BYTES : POST_HANDSHAKE_BYTES;
+                        size_t         kaLen   = (i == 0 && zwiftReady()) ? sizeof(RIDE_ON_BYTES) : sizeof(POST_HANDSHAKE_BYTES);
+                        if (p.chrSyncRx && p.chrSyncRx->writeValue(kaBytes, kaLen, false)) {
                             p.keepAlivesSent++;
                         }
                     }
