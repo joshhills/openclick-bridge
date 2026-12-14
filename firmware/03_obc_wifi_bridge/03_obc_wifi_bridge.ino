@@ -1,5 +1,5 @@
 /*
- * Milestone 4 (v1.0.0): OpenClick Bridge (Concurrent Dual-BLE + Auto-Sleep + OTA)
+ * Milestone 4 (v1.0.1): OpenClick Bridge (Concurrent Dual-BLE + Auto-Sleep + OTA)
  * Target: Waveshare ESP32-S3-Zero (ESP32-S3, 4MB Flash, 2MB QSPI PSRAM, WS2812 on GPIO21 RGB)
  * Partition Scheme: No FS 4MB (2MB APP x2: app0 / app1 OTA)
  *
@@ -29,7 +29,7 @@
 
 #include "secrets.h"
 
-static constexpr const char* FW_VERSION = "v1.0.0";
+static constexpr const char* FW_VERSION = "v1.0.1";
 
 // ---------------- Hardware & Protocol Constants ----------------
 static constexpr uint8_t  LED_PIN             = 21;
@@ -51,8 +51,11 @@ static constexpr uint32_t DEDUPE_WINDOW_MS      = 25;
 static constexpr uint32_t SLEEP_COOLDOWN_MS     = 210000UL;  // 3.5 min so pucks enter deep sleep
 static constexpr uint32_t RIDE_END_GRACE_MS     = 60000UL;   // 60 s after MyWhoosh disconnects
 static constexpr uint32_t WIFI_RETRY_MS         = 10000;
+static constexpr uint32_t WIFI_BOOT_TIMEOUT_MS  = 20000UL;   // 20 s STA wait before SoftAP fallback
 static constexpr uint32_t WIFI_HARD_RESET_MS    = 60000UL;   // 60 s offline -> disconnect(true) + reconnect
 static constexpr uint32_t WIFI_REBOOT_OFFLINE_MS= 300000UL;  // 5 min offline -> clean reboot
+static constexpr uint32_t AP_IDLE_RETRY_MS      = 300000UL;  // 5 min idle SoftAP -> retry saved STA creds
+static constexpr const char* SETUP_AP_SSID      = "OpenClick-Setup";
 static constexpr uint16_t LEFT_PUCK_BITS        = 0x0F0F;
 static constexpr uint16_t RIGHT_PUCK_BITS       = 0xF0F0;
 
@@ -185,6 +188,11 @@ static QueueHandle_t g_rxQueue = nullptr;
 static portMUX_TYPE  g_mux     = portMUX_INITIALIZER_UNLOCKED;
 
 static char          g_deviceId[32]        = "openclick-bridge";
+static char          g_wifiSsid[64]        = "";
+static char          g_wifiPass[64]        = "";
+static bool          g_apModeActive        = false;
+static uint32_t      g_apIdleSinceMs       = 0;
+static bool          g_httpStarted         = false;
 static bool          g_netServicesReady    = false;
 static uint32_t      g_lastWifiCheckMs     = 0;
 static uint32_t      g_wifiDownSinceMs     = 0;
@@ -421,6 +429,11 @@ static void updateLed(uint32_t nowMs) {
         setLed(0, 48, 48);  // Cyan flash on OBC button transmission
         return;
     }
+    if (g_apModeActive) {
+        bool on = ((nowMs / 500) % 2) == 0;
+        setLed(on ? 24 : 0, 0, on ? 32 : 0);  // Slow magenta blink: OpenClick-Setup SoftAP
+        return;
+    }
     if (WiFi.status() != WL_CONNECTED) {
         bool on = ((nowMs / 400) % 2) == 0;
         setLed(on ? 20 : 0, on ? 20 : 0, on ? 20 : 0);
@@ -481,9 +494,63 @@ static void applyPreset(const String& preset) {
     }
 }
 
+static bool isPlaceholderWifiSsid(const char* s) {
+    return !s || s[0] == '\0' || strcmp(s, "YOUR_WIFI_SSID") == 0;
+}
+
+static void saveWifiCredentials(const char* ssid, const char* pass) {
+    strncpy(g_wifiSsid, ssid, sizeof(g_wifiSsid) - 1);
+    g_wifiSsid[sizeof(g_wifiSsid) - 1] = '\0';
+    strncpy(g_wifiPass, pass ? pass : "", sizeof(g_wifiPass) - 1);
+    g_wifiPass[sizeof(g_wifiPass) - 1] = '\0';
+    if (!g_prefs.begin("clickbridge", false)) return;
+    g_prefs.putString("wifi_ssid", g_wifiSsid);
+    g_prefs.putString("wifi_pass", g_wifiPass);
+    g_prefs.end();
+}
+
+static void clearWifiCredentials() {
+    g_wifiSsid[0] = '\0';
+    g_wifiPass[0] = '\0';
+    if (!g_prefs.begin("clickbridge", false)) return;
+    g_prefs.remove("wifi_ssid");
+    g_prefs.remove("wifi_pass");
+    g_prefs.end();
+}
+
 static void loadConfig() {
     resetDefaultMap();
-    if (!g_prefs.begin("clickbridge", false)) return;
+    if (!g_prefs.begin("clickbridge", false)) {
+        if (!isPlaceholderWifiSsid(WIFI_SSID)) {
+            strncpy(g_wifiSsid, WIFI_SSID, sizeof(g_wifiSsid) - 1);
+            g_wifiSsid[sizeof(g_wifiSsid) - 1] = '\0';
+            strncpy(g_wifiPass, WIFI_PASSWORD, sizeof(g_wifiPass) - 1);
+            g_wifiPass[sizeof(g_wifiPass) - 1] = '\0';
+        }
+        return;
+    }
+
+    String savedSsid = g_prefs.getString("wifi_ssid", "");
+    String savedPass = g_prefs.getString("wifi_pass", "");
+    if (!isPlaceholderWifiSsid(savedSsid.c_str())) {
+        strncpy(g_wifiSsid, savedSsid.c_str(), sizeof(g_wifiSsid) - 1);
+        g_wifiSsid[sizeof(g_wifiSsid) - 1] = '\0';
+        strncpy(g_wifiPass, savedPass.c_str(), sizeof(g_wifiPass) - 1);
+        g_wifiPass[sizeof(g_wifiPass) - 1] = '\0';
+        Serial.printf("[WIFI] Loaded Wi-Fi SSID from NVS: \"%s\"\n", g_wifiSsid);
+    } else if (!isPlaceholderWifiSsid(WIFI_SSID)) {
+        strncpy(g_wifiSsid, WIFI_SSID, sizeof(g_wifiSsid) - 1);
+        g_wifiSsid[sizeof(g_wifiSsid) - 1] = '\0';
+        strncpy(g_wifiPass, WIFI_PASSWORD, sizeof(g_wifiPass) - 1);
+        g_wifiPass[sizeof(g_wifiPass) - 1] = '\0';
+        g_prefs.putString("wifi_ssid", g_wifiSsid);
+        g_prefs.putString("wifi_pass", g_wifiPass);
+        Serial.printf("[WIFI] Seeded NVS credentials from secrets.h (SSID=\"%s\")\n", g_wifiSsid);
+    } else {
+        g_wifiSsid[0] = '\0';
+        g_wifiPass[0] = '\0';
+        Serial.println("[WIFI] No Wi-Fi credentials in NVS (secrets.h has placeholder)");
+    }
 
     uint8_t m = g_prefs.getUChar("mode", (uint8_t)TargetMode::DUAL);
     if (m <= (uint8_t)TargetMode::RIGHT_ONLY) {
@@ -1346,12 +1413,20 @@ static void handleHttpStatus() {
     j += ",\"uptime_ms\":";
     j += String(nowMs);
 
-    j += ",\"wifi\":{\"ssid\":\"";
-    jsonEscapeAppend(j, WiFi.SSID().c_str());
-    j += "\",\"ip\":\"";
-    jsonEscapeAppend(j, WiFi.localIP().toString().c_str());
+    j += ",\"wifi\":{\"mode\":\"";
+    j += (g_apModeActive ? "AP" : "STA");
+    j += "\",\"ap_mode\":";
+    j += (g_apModeActive ? "true" : "false");
+    j += ",\"ssid\":\"";
+    jsonEscapeAppend(j, g_apModeActive ? SETUP_AP_SSID : WiFi.SSID().c_str());
+    j += "\",\"configured_ssid\":\"";
+    jsonEscapeAppend(j, g_wifiSsid);
+    j += "\",\"has_creds\":";
+    j += ((g_wifiSsid[0] != '\0') ? "true" : "false");
+    j += ",\"ip\":\"";
+    jsonEscapeAppend(j, g_apModeActive ? WiFi.softAPIP().toString().c_str() : WiFi.localIP().toString().c_str());
     j += "\",\"mdns\":\"openclick-bridge.local\",\"rssi\":";
-    j += String(WiFi.RSSI());
+    j += String(g_apModeActive ? 0 : WiFi.RSSI());
     j += "}";
 
     j += ",\"ble\":{\"mode\":\"";
@@ -1562,6 +1637,35 @@ static void handleHttpBleSleep() {
     g_httpServer.send(200, "application/json", "{\"ok\":true}");
 }
 
+static void handleHttpWifiConfig() {
+    if (g_httpServer.hasArg("clear") && g_httpServer.arg("clear") == "1") {
+        clearWifiCredentials();
+        Serial.printf("[%8lu ms] [WIFI] Cleared NVS Wi-Fi credentials via web UI; rebooting into setup AP\n",
+                      (unsigned long)millis());
+        g_httpServer.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
+        delay(400);
+        ESP.restart();
+        return;
+    }
+
+    String ssid = g_httpServer.hasArg("ssid") ? g_httpServer.arg("ssid") : "";
+    ssid.trim();
+    String pass = g_httpServer.hasArg("pass") ? g_httpServer.arg("pass") : "";
+
+    if (ssid.length() < 1 || ssid.length() > 32 || isPlaceholderWifiSsid(ssid.c_str()) || pass.length() > 63) {
+        g_httpServer.send(400, "application/json",
+                          "{\"ok\":false,\"error\":\"Valid 1-32 char SSID required (password <= 63 chars)\"}");
+        return;
+    }
+
+    saveWifiCredentials(ssid.c_str(), pass.c_str());
+    Serial.printf("[%8lu ms] [WIFI] Saved NVS Wi-Fi SSID \"%s\" via web UI; rebooting...\n",
+                  (unsigned long)millis(), g_wifiSsid);
+    g_httpServer.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
+    delay(400);
+    ESP.restart();
+}
+
 static void handleHttpOtaUpload() {
     HTTPUpload& upload = g_httpServer.upload();
     if (upload.status == UPLOAD_FILE_START) {
@@ -1615,6 +1719,47 @@ static void handleHttpOtaDone() {
 }
 
 // ---------------- Network & mDNS Setup ----------------
+static void ensureHttpServerStarted() {
+    if (g_httpStarted) return;
+    g_httpServer.on("/", HTTP_GET, handleHttpRoot);
+    g_httpServer.on("/api/live", HTTP_GET, handleHttpLive);
+    g_httpServer.on("/api/status", HTTP_GET, handleHttpStatus);
+    g_httpServer.on("/api/config", HTTP_POST, handleHttpConfig);
+    g_httpServer.on("/api/wifi", HTTP_POST, handleHttpWifiConfig);
+    g_httpServer.on("/api/test_btn", HTTP_POST, handleHttpTestBtn);
+    g_httpServer.on("/api/ble_reconnect", HTTP_POST, handleHttpBleReconnect);
+    g_httpServer.on("/api/ble_sleep", HTTP_POST, handleHttpBleSleep);
+    g_httpServer.on("/api/ota", HTTP_POST, handleHttpOtaDone, handleHttpOtaUpload);
+    g_httpServer.on("/update", HTTP_POST, handleHttpOtaDone, handleHttpOtaUpload);
+    g_httpServer.onNotFound([]() {
+        if (g_apModeActive) {
+            g_httpServer.sendHeader("Location", "http://192.168.4.1/", true);
+            g_httpServer.send(302, "text/plain", "");
+        } else {
+            g_httpServer.send(404, "text/plain", "Not found");
+        }
+    });
+    g_httpServer.begin();
+    g_httpStarted = true;
+}
+
+static void startSetupAp(const char* reason) {
+    g_apModeActive  = true;
+    g_apIdleSinceMs = millis();
+
+    WiFi.disconnect(true);
+    delay(100);
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(SETUP_AP_SSID);
+
+    ensureHttpServerStarted();
+    Serial.printf("[%8lu ms] [WIFI] Setup SoftAP \"%s\" started at http://%s/ (reason: %s)\n",
+                  (unsigned long)millis(),
+                  SETUP_AP_SSID,
+                  WiFi.softAPIP().toString().c_str(),
+                  reason);
+}
+
 static void startNetworkServicesIfReady() {
     if (g_netServicesReady || WiFi.status() != WL_CONNECTED) return;
 
@@ -1644,16 +1789,7 @@ static void startNetworkServicesIfReady() {
     Serial.printf("[%8lu ms] [OBC] TCP server listening on port %u\n",
                   (unsigned long)millis(), OBC_TCP_PORT);
 
-    g_httpServer.on("/", HTTP_GET, handleHttpRoot);
-    g_httpServer.on("/api/live", HTTP_GET, handleHttpLive);
-    g_httpServer.on("/api/status", HTTP_GET, handleHttpStatus);
-    g_httpServer.on("/api/config", HTTP_POST, handleHttpConfig);
-    g_httpServer.on("/api/test_btn", HTTP_POST, handleHttpTestBtn);
-    g_httpServer.on("/api/ble_reconnect", HTTP_POST, handleHttpBleReconnect);
-    g_httpServer.on("/api/ble_sleep", HTTP_POST, handleHttpBleSleep);
-    g_httpServer.on("/api/ota", HTTP_POST, handleHttpOtaDone, handleHttpOtaUpload);
-    g_httpServer.on("/update", HTTP_POST, handleHttpOtaDone, handleHttpOtaUpload);
-    g_httpServer.begin();
+    ensureHttpServerStarted();
     Serial.printf("[%8lu ms] [HTTP] Web UI listening on http://%s/ (http://openclick-bridge.local/)\n",
                   (unsigned long)millis(), WiFi.localIP().toString().c_str());
 
@@ -1704,43 +1840,71 @@ void setup() {
     g_lastActivityMs = millis();
 
     // Wi-Fi STA setup (KEEP WiFi.setSleep(true) for Wi-Fi + Dual-BLE coexistence!)
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(true);
-    WiFi.setHostname("openclick-bridge");
-    WiFi.setAutoReconnect(true);
-    Serial.printf("[%8lu ms] [WIFI] Connecting to SSID \"%s\"...\n", (unsigned long)millis(), WIFI_SSID);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    if (g_wifiSsid[0] == '\0') {
+        startSetupAp("no Wi-Fi credentials in NVS");
+    } else {
+        WiFi.mode(WIFI_STA);
+        WiFi.setSleep(true);
+        WiFi.setHostname("openclick-bridge");
+        WiFi.setAutoReconnect(true);
+        Serial.printf("[%8lu ms] [WIFI] Connecting to SSID \"%s\"...\n", (unsigned long)millis(), g_wifiSsid);
+        WiFi.begin(g_wifiSsid, g_wifiPass);
 
-    uint32_t wifiWaitStart = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - wifiWaitStart < 12000)) {
-        updateLed(millis());
-        delay(100);
+        uint32_t wifiWaitStart = millis();
+        while (WiFi.status() != WL_CONNECTED && (millis() - wifiWaitStart < WIFI_BOOT_TIMEOUT_MS)) {
+            updateLed(millis());
+            delay(100);
+        }
+        if (WiFi.status() == WL_CONNECTED) {
+            startNetworkServicesIfReady();
+        } else {
+            startSetupAp("STA connect timeout (20s)");
+        }
     }
-    startNetworkServicesIfReady();
 
-    // NimBLE setup
-    NimBLEDevice::init("");
-    NimBLEDevice::setPower(9);
+    // NimBLE setup (skip during SoftAP provisioning to conserve RAM and avoid 2.4 GHz AP interference)
+    if (!g_apModeActive) {
+        NimBLEDevice::init("");
+        NimBLEDevice::setPower(9);
 
-    g_pScan = NimBLEDevice::getScan();
-    g_pScan->setScanCallbacks(&g_scanCallbacks, false);
-    g_pScan->setActiveScan(true);
-    g_pScan->setInterval(60);
-    g_pScan->setWindow(30);
-    g_pScan->setMaxResults(0);
+        g_pScan = NimBLEDevice::getScan();
+        g_pScan->setScanCallbacks(&g_scanCallbacks, false);
+        g_pScan->setActiveScan(true);
+        g_pScan->setInterval(60);
+        g_pScan->setWindow(30);
+        g_pScan->setMaxResults(0);
 
-    Serial.printf("[%8lu ms] [BLE] Initial mode=%s ka=%d led=%d idle_slp=%um ride_slp=%d\n",
-                  (unsigned long)millis(),
-                  targetModeStr(g_targetMode),
-                  g_kaEnabled ? 1 : 0,
-                  g_ledEnabled ? 1 : 0,
-                  (unsigned)g_idleSleepMin,
-                  g_rideLinkedSleep ? 1 : 0);
+        Serial.printf("[%8lu ms] [BLE] Initial mode=%s ka=%d led=%d idle_slp=%um ride_slp=%d\n",
+                      (unsigned long)millis(),
+                      targetModeStr(g_targetMode),
+                      g_kaEnabled ? 1 : 0,
+                      g_ledEnabled ? 1 : 0,
+                      (unsigned)g_idleSleepMin,
+                      g_rideLinkedSleep ? 1 : 0);
+    }
 }
 
 void loop() {
     uint32_t nowMs = millis();
     updateLed(nowMs);
+
+    if (g_apModeActive) {
+        if (g_httpStarted) {
+            g_httpServer.handleClient();
+        }
+        if (!g_otaInProgress && g_wifiSsid[0] != '\0') {
+            if (WiFi.softAPgetStationNum() > 0) {
+                g_apIdleSinceMs = nowMs;
+            } else if (nowMs - g_apIdleSinceMs >= AP_IDLE_RETRY_MS) {
+                Serial.printf("[%8lu ms] [WIFI] Setup AP idle 5m; rebooting to retry saved SSID \"%s\"...\n",
+                              (unsigned long)nowMs, g_wifiSsid);
+                delay(100);
+                ESP.restart();
+            }
+        }
+        delay(5);
+        return;
+    }
 
     if (WiFi.status() == WL_CONNECTED) {
         g_wifiDownSinceMs     = 0;
@@ -1766,16 +1930,18 @@ void loop() {
             WiFi.mode(WIFI_STA);
             WiFi.setSleep(true);
             WiFi.setHostname("openclick-bridge");
-            WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+            WiFi.begin(g_wifiSsid, g_wifiPass);
         } else if (nowMs - g_lastWifiCheckMs >= WIFI_RETRY_MS) {
             g_lastWifiCheckMs = nowMs;
-            Serial.printf("[%8lu ms] [WIFI] Reconnecting to \"%s\"...\n", (unsigned long)nowMs, WIFI_SSID);
+            Serial.printf("[%8lu ms] [WIFI] Reconnecting to \"%s\"...\n", (unsigned long)nowMs, g_wifiSsid);
             WiFi.reconnect();
         }
     }
 
-    if (g_netServicesReady) {
+    if (g_httpStarted) {
         g_httpServer.handleClient();
+    }
+    if (g_netServicesReady) {
         pollObcServer();
     }
 

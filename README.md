@@ -1,4 +1,4 @@
-# OpenClick Bridge (`v1.0.0`)
+# OpenClick Bridge (`v1.0.1`)
 
 Standalone, wall-powered ESP32-S3 firmware that bridges wireless handlebar shifters over BLE directly to MyWhoosh via OpenBikeControl over Wi-Fi—with zero host computer, zero companion login/unlock, and zero subscription apps.
 
@@ -44,6 +44,12 @@ Standalone, wall-powered ESP32-S3 firmware that bridges wireless handlebar shift
    - Open `http://openclick-bridge.local/` to view telemetry, remap buttons, click **Check for Updates** (queries `joshhills/openclick-bridge` releases in-browser), or flash future `.bin` builds via `/update`.
    - For desk testing without an iPad/trainer, run `python3 tools/mock_obc_client.py`.
 
+### Wi-Fi Setup & Prebuilt `.bin` Upgrades
+
+- **NVS Credential Persistence:** Wi-Fi credentials (`wifi_ssid`, `wifi_pass`) are stored in ESP32 NVS (`Preferences`). If NVS is empty on boot and `firmware/secrets.h` has a non-placeholder `WIFI_SSID`, the bridge automatically seeds NVS once—so OTA flashing a prebuilt GitHub Release `.bin` via `/update` preserves your Wi-Fi credentials.
+- **Zero-Config SoftAP Fallback (`OpenClick-Setup`):** If NVS has no credentials (such as a fresh install using a prebuilt `.bin`) or the configured Wi-Fi fails to connect within `20 s`, the bridge starts an open `OpenClick-Setup` access point at `http://192.168.4.1/` (LED blinks magenta) where you can enter your 2.4 GHz Wi-Fi SSID and password and reboot directly onto your LAN. You can also update or forget saved credentials anytime from the Web UI's **Wi-Fi Configuration** card.
+- **Flashing Prebuilt Releases:** If upgrading an existing `no_fs` board, upload the release `.bin` via `/update` (or `esptool.py --chip esp32s3 write_flash 0x10000 openclick-bridge-v1.0.1-esp32s3.bin`). For a completely erased/new ESP32-S3 chip, compile and upload once via `arduino-cli` above to write the bootloader and `no_fs` dual-OTA partition table.
+
 See [docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md) for the distilled BLE and OpenBikeControl protocol findings.
 
 ---
@@ -58,7 +64,7 @@ shasum -a 256 -c SHA256SUMS.txt   # macOS
 # sha256sum -c SHA256SUMS.txt     # Linux
 
 # Verify GitHub SLSA build provenance attestation
-gh attestation verify openclick-bridge-v1.0.0-esp32s3.bin --repo joshhills/openclick-bridge
+gh attestation verify openclick-bridge-v1.0.1-esp32s3.bin --repo joshhills/openclick-bridge
 ```
 
 ---

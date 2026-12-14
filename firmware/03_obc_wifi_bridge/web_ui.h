@@ -25,8 +25,8 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
   .bad{background:rgba(248,81,73,.2);color:#ff7b72}
   .mut{background:rgba(139,152,165,.18);color:#8b98a5}
   .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
-  button,select,input[type="file"],input[type="text"]{background:#24303d;color:var(--txt);border:1px solid #38485a;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;max-width:100%}
-  input[type="text"]{cursor:text}
+  button,select,input[type="file"],input[type="text"],input[type="password"]{background:#24303d;color:var(--txt);border:1px solid #38485a;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;max-width:100%}
+  input[type="text"],input[type="password"]{cursor:text}
   button:hover{border-color:var(--acc)}
   button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
   button.ghost{background:#151c24;border-color:#2e3a48}
@@ -51,6 +51,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
 <div class="wrap">
   <h1>OpenClick Bridge <span id="fwBadge" class="pill mut">...</span> <span id="badge" class="pill warn">...</span> <a id="updBadge" class="pill ok" style="display:none;text-decoration:none" href="#otaCard"></a></h1>
   <div class="sub" id="sub">Loading telemetry...</div>
+  <div id="apBanner" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(210,153,34,.16);border:1px solid rgba(210,153,34,.45);color:#e3b341;font-size:13px">Setup Mode (OpenClick-Setup / 192.168.4.1): Enter your 2.4 GHz Wi-Fi credentials below and click Save Wi-Fi &amp; Reboot.</div>
 
   <div class="grid">
     <div class="card">
@@ -242,21 +243,36 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
 
-  <div class="card" id="otaCard">
-    <h2>Firmware &amp; Browser OTA Update <span id="otaMeta" style="text-transform:none;font-weight:500">-</span></h2>
-    <div class="row" style="margin-top:0">
-      <span style="font-size:12px;color:var(--mut)">GitHub Repo:</span>
-      <input type="text" id="ghRepoInp" style="width:230px" placeholder="owner/repo">
-      <button class="sm ghost" onclick="saveGhRepo()">Save Repo</button>
-      <button class="sm" onclick="checkUpdates()">Check for Updates</button>
+  <div class="grid" id="bottomGrid">
+    <div class="card" id="wifiCard">
+      <h2>Wi-Fi Configuration <span id="wifiSaved" style="text-transform:none;font-weight:500">-</span></h2>
+      <div class="row" style="margin-top:0">
+        <input type="text" id="wifiSsidInp" style="flex:1;min-width:160px" maxlength="32" placeholder="2.4 GHz Wi-Fi SSID">
+        <input type="password" id="wifiPassInp" style="flex:1;min-width:160px" maxlength="63" placeholder="Wi-Fi Password (blank if open)">
+      </div>
+      <div class="row">
+        <button class="primary sm" onclick="saveWifi()">Save Wi-Fi &amp; Reboot</button>
+        <button class="sm ghost" onclick="clearWifi()">Forget Wi-Fi</button>
+        <span id="wifiMsg" style="font-size:12px;color:var(--mut)"></span>
+      </div>
     </div>
-    <div id="updBox" style="display:none;margin-top:8px;padding:8px 10px;border-radius:7px;background:#131a22;border:1px solid var(--line);font-size:12.5px"></div>
-    <div class="row">
-      <input type="file" id="otaFile" accept=".bin">
-      <button class="primary sm" onclick="uploadOta()">Upload &amp; Flash OTA</button>
-      <span id="otaMsg" style="font-size:12px;color:var(--mut)"></span>
+
+    <div class="card" id="otaCard">
+      <h2>Firmware &amp; Browser OTA Update <span id="otaMeta" style="text-transform:none;font-weight:500">-</span></h2>
+      <div class="row" style="margin-top:0">
+        <span style="font-size:12px;color:var(--mut)">GitHub Repo:</span>
+        <input type="text" id="ghRepoInp" style="width:230px" placeholder="owner/repo">
+        <button class="sm ghost" onclick="saveGhRepo()">Save Repo</button>
+        <button class="sm" onclick="checkUpdates()">Check for Updates</button>
+      </div>
+      <div id="updBox" style="display:none;margin-top:8px;padding:8px 10px;border-radius:7px;background:#131a22;border:1px solid var(--line);font-size:12.5px"></div>
+      <div class="row">
+        <input type="file" id="otaFile" accept=".bin">
+        <button class="primary sm" onclick="uploadOta()">Upload &amp; Flash OTA</button>
+        <span id="otaMsg" style="font-size:12px;color:var(--mut)"></span>
+      </div>
+      <div class="pbar" id="otaBar"><div id="otaFill"></div></div>
     </div>
-    <div class="pbar" id="otaBar"><div id="otaFill"></div></div>
   </div>
   <div style="margin-top:12px;text-align:center;font-size:12px;color:var(--mut)">
     OpenClick Bridge &mdash; Independent open-source firmware (MIT). Not affiliated with or endorsed by Zwift, Inc. or MyWhoosh.
@@ -275,7 +291,7 @@ const BITS = [
 let cfgInitialized = false;
 let liveMap = {};
 let lastSeenSeq = -1;
-let curFwVer = 'v1.0.0';
+let curFwVer = 'v1.0.1';
 const OBC_NAME_MAP = Object.fromEntries(OBC_OPTS);
 
 function cmpSemver(a, b){
@@ -449,6 +465,43 @@ function applyPreset(name){
   post('/api/config?preset='+name);
 }
 
+async function saveWifi(){
+  const ssid = document.getElementById('wifiSsidInp').value.trim();
+  const pass = document.getElementById('wifiPassInp').value;
+  const msg = document.getElementById('wifiMsg');
+  if(!ssid){ msg.textContent = 'Enter a Wi-Fi SSID.'; return; }
+  msg.textContent = 'Saving to NVS & rebooting...';
+  try{
+    const body = 'ssid=' + encodeURIComponent(ssid) + '&pass=' + encodeURIComponent(pass);
+    const r = await fetch('/api/wifi', {
+      method: 'POST',
+      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body
+    });
+    const res = await r.json();
+    if(r.ok && res.ok){
+      msg.textContent = 'Saved! Rebooting onto your Wi-Fi (http://openclick-bridge.local/)...';
+    }else{
+      msg.textContent = res.error || 'Save failed.';
+    }
+  }catch(err){
+    msg.textContent = 'Save error.';
+  }
+}
+
+async function clearWifi(){
+  if(!confirm('Forget saved NVS Wi-Fi credentials and reboot into OpenClick-Setup AP (192.168.4.1)?')) return;
+  const msg = document.getElementById('wifiMsg');
+  msg.textContent = 'Clearing credentials & rebooting into OpenClick-Setup AP...';
+  try{
+    await fetch('/api/wifi', {
+      method: 'POST',
+      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body: 'clear=1'
+    });
+  }catch(err){}
+}
+
 function uploadOta(){
   const inp = document.getElementById('otaFile');
   if(!inp.files.length){ alert('Select a compiled .bin firmware file first.'); return; }
@@ -487,7 +540,9 @@ async function refresh(){
     const r = await fetch('/api/status');
     const d = await r.json();
     const badge = document.getElementById('badge');
-    if(d.ble.paused){
+    if(d.wifi.ap_mode){
+      badge.className='pill warn'; badge.textContent=`SETUP AP (${d.wifi.ip})`;
+    }else if(d.ble.paused){
       badge.className='pill mut';
       badge.textContent = d.ble.resume_in_s > 0 ? `SLEEPING (${d.ble.resume_in_s}s)` : 'BLE PAUSED';
     }else if(d.ble.connected_count > 0 && d.obc.clients.length > 0){
@@ -497,8 +552,21 @@ async function refresh(){
     }else{
       badge.className='pill bad'; badge.textContent='SCANNING BLE';
     }
-    curFwVer = d.fw_version || 'v1.0.0';
+    curFwVer = d.fw_version || 'v1.0.1';
     document.getElementById('fwBadge').textContent = curFwVer;
+    const apBan = document.getElementById('apBanner');
+    apBan.style.display = d.wifi.ap_mode ? 'block' : 'none';
+    const wifiCard = document.getElementById('wifiCard');
+    const bottomGrid = document.getElementById('bottomGrid');
+    if(d.wifi.ap_mode && wifiCard.previousElementSibling !== apBan){
+      apBan.after(wifiCard);
+      wifiCard.style.marginBottom = '12px';
+    }else if(!d.wifi.ap_mode && wifiCard.parentElement !== bottomGrid){
+      bottomGrid.prepend(wifiCard);
+      wifiCard.style.marginBottom = '';
+    }
+    document.getElementById('wifiSaved').textContent =
+      d.wifi.has_creds ? `Saved: ${d.wifi.configured_ssid}` : 'No saved Wi-Fi';
     document.getElementById('sub').textContent =
       `Device: ${d.device_id} | Slot: ${d.ota_part} | Uptime: ${Math.floor(d.uptime_ms/1000)}s | Idle: ${d.ble.idle_s}s | RSSI: ${d.wifi.rssi} dBm`;
     document.getElementById('otaMeta').textContent =
@@ -535,6 +603,7 @@ async function refresh(){
       document.getElementById('rideSlpChk').checked = !!d.ble.ride_sleep;
       document.getElementById('idleSlpSel').value = String(d.ble.idle_sleep_min);
       if(d.gh_repo) document.getElementById('ghRepoInp').value = d.gh_repo;
+      if(d.wifi.configured_ssid) document.getElementById('wifiSsidInp').value = d.wifi.configured_ssid;
       cfgInitialized = true;
     }
 
