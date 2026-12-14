@@ -263,10 +263,12 @@ struct ObcClientSlot {
     bool       active;
     uint8_t    rxBuf[256];
     size_t     rxLen;
+    uint8_t    protoVer;
     char       appId[32];
     char       appVer[24];
     uint8_t    supportedCount;
-    uint8_t    supportedBtns[32];
+    uint8_t    supportedTotal;
+    uint8_t    supportedBtns[64];
     bool       hasAppInfo;
     uint32_t   pingsAnswered;
     uint32_t   connectedAtMs;
@@ -1125,6 +1127,7 @@ static void processObcSlotRx(ObcClientSlot& slot) {
             int msgLen = appInfoMsgLen(slot.rxBuf, slot.rxLen);
             if (msgLen < 0) break;
 
+            slot.protoVer = slot.rxBuf[1];
             uint8_t idLen = slot.rxBuf[2];
             size_t copyId = idLen < sizeof(slot.appId) - 1 ? idLen : sizeof(slot.appId) - 1;
             memcpy(slot.appId, slot.rxBuf + 3, copyId);
@@ -1138,6 +1141,7 @@ static void processObcSlotRx(ObcClientSlot& slot) {
 
             j += 1 + verLen;
             uint8_t cnt = slot.rxBuf[j];
+            slot.supportedTotal = cnt;
             slot.supportedCount = cnt < sizeof(slot.supportedBtns) ? cnt : sizeof(slot.supportedBtns);
             if (slot.supportedCount > 0) {
                 memcpy(slot.supportedBtns, slot.rxBuf + j + 1, slot.supportedCount);
@@ -1186,9 +1190,11 @@ static void pollObcServer() {
             s.sock.setNoDelay(true);
             s.active         = true;
             s.rxLen          = 0;
+            s.protoVer       = 0;
             s.hasAppInfo     = false;
             s.pingsAnswered  = 0;
             s.supportedCount = 0;
+            s.supportedTotal = 0;
             s.connectedAtMs  = millis();
             strcpy(s.appId, "pending");
             strcpy(s.appVer, "-");
@@ -2020,7 +2026,7 @@ static void handleHttpStatus() {
     }
 
     String j;
-    j.reserve(3800);
+    j.reserve(4200);
     j += "{\"device_id\":\"";
     jsonEscapeAppend(j, g_deviceId);
     j += "\",\"fw_version\":\"";
@@ -2114,7 +2120,18 @@ static void handleHttpStatus() {
             jsonEscapeAppend(j, g_obcClients[i].appVer);
             j += "\",\"pings\":";
             j += String(g_obcClients[i].pingsAnswered);
-            j += "}";
+            j += ",\"proto_ver\":";
+            j += String((unsigned)g_obcClients[i].protoVer);
+            j += ",\"has_app_info\":";
+            j += (g_obcClients[i].hasAppInfo ? "true" : "false");
+            j += ",\"supported_total\":";
+            j += String((unsigned)g_obcClients[i].supportedTotal);
+            j += ",\"supported_btns\":[";
+            for (uint8_t sb = 0; sb < g_obcClients[i].supportedCount; ++sb) {
+                if (sb > 0) j += ",";
+                j += String((unsigned)g_obcClients[i].supportedBtns[sb]);
+            }
+            j += "]}";
         }
     }
     j += "]}";

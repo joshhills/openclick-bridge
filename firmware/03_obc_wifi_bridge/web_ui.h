@@ -357,6 +357,21 @@ const flashUntil = new Array(16).fill(0);
 let curFwVer = 'v1.2.0';
 const OBC_NAME_MAP = Object.fromEntries(OBC_OPTS);
 const HID_NAME_MAP = Object.fromEntries(HID_OPTS);
+const OBC_SPEC_NAMES = {
+  0x01:'SHIFT_UP', 0x02:'SHIFT_DOWN', 0x03:'GEAR_SET',
+  0x10:'UP', 0x11:'DOWN', 0x12:'LEFT', 0x13:'RIGHT',
+  0x14:'SELECT', 0x15:'BACK', 0x16:'MENU', 0x17:'HOME',
+  0x18:'STEER_LEFT', 0x19:'STEER_RIGHT',
+  0x20:'ERG_UP', 0x21:'ERG_DOWN', 0x22:'ERG_TOGGLE',
+  0x23:'PAUSE', 0x24:'SKIP_INTERVAL', 0x25:'WORKOUT_INTENSITY_UP', 0x26:'WORKOUT_INTENSITY_DOWN',
+  0x30:'EMOTE_1', 0x31:'EMOTE_2', 0x32:'EMOTE_3', 0x33:'EMOTE_4', 0x34:'EMOTE_5', 0x35:'EMOTE_6',
+  0x36:'LAP', 0x37:'UTURN', 0x38:'POWERUP', 0x39:'BELL',
+  0x40:'CAMERA', 0x41:'CAMERA_1', 0x42:'CAMERA_2', 0x43:'CAMERA_3', 0x44:'HUD'
+};
+function fmtObcBtn(id){
+  const hex = '0x' + Number(id).toString(16).toUpperCase().padStart(2,'0');
+  return OBC_SPEC_NAMES[id] ? `${hex} (${OBC_SPEC_NAMES[id]})` : hex;
+}
 
 function escHtml(s){
   return String(s == null ? '' : s)
@@ -762,7 +777,16 @@ async function refresh(){
     document.getElementById('obcClients').innerHTML = !d.obc.enabled
       ? 'OpenBikeControl server off (Bluetooth HID mode active).'
       : (d.obc.clients.length
-          ? d.obc.clients.map(c=>`<code>${escHtml(c.app_id)} v${escHtml(c.version)}</code> from ${escHtml(c.ip)} (pings: ${escHtml(c.pings)})`).join('<br>')
+          ? d.obc.clients.map(c=>{
+              const hdr = `<code>${escHtml(c.app_id)} v${escHtml(c.version)}</code> from ${escHtml(c.ip)} (pings: ${escHtml(c.pings)})`;
+              const btns = Array.isArray(c.supported_btns) ? c.supported_btns : [];
+              const sup = !c.has_app_info
+                ? 'AppInfo pending...'
+                : (btns.length
+                    ? `Supported (${escHtml(c.supported_total ?? btns.length)}): ${btns.map(b=>escHtml(fmtObcBtn(b))).join(', ')}`
+                    : 'Supported: none advertised');
+              return `<div>${hdr}<div style="font-size:11.5px;color:var(--mut);margin-top:2px">${sup}</div></div>`;
+            }).join('')
           : 'Waiting for OpenBikeControl app on port 36867...');
 
     buildMapTable(d.map, d.hid_map);

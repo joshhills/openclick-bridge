@@ -109,3 +109,4 @@ Empirical HIL testing on FW `1.2.0` (`HW B.0`) using both `03_obc_wifi_bridge` a
   - `0x00` (`MSG_PING`, App -> Device): 1-byte ping every ~4 s -> **must reply with `MSG_STATUS`**.
   - `0x03` (`MSG_HAPTIC`, App -> Device): fixed 4 bytes (consume & ignore).
   - `0x04` (`MSG_APP_INFO`, App -> Device): `[0x04][ver][id_len][id...][ver_len][ver...][cnt][ids...]` -> **must re-send `MSG_STATUS` immediately after parsing** (MyWhoosh ignores button packets if status is only sent on initial TCP accept).
+    - Observed in MyWhoosh (`app_id=mywhoosh v5.7.0` on MyWhoosh 6.4.0 iPad): advertises 14 supported IDs (`0x01`, `0x02`, `0x03`, `0x10`–`0x19`, `0x40`); does not advertise `0x44` (`HUD`). While actively riding, MyWhoosh responds to virtual shifting (`0x01`/`0x02`, with Virtual Shifting enabled in settings) and steering (`0x18`/`0x19`), whereas `0x10`–`0x17` and `0x40` are ignored in-ride (D-pad/`SELECT` act only on select menus).
