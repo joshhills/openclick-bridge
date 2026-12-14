@@ -1,0 +1,15 @@
+# Secrets (Wi-Fi credentials)
+secrets.h
+**/secrets.h
+
+# Build & release artifacts
+build/
+dist/
+*.bin
+*.elf
+*.map
+
+# OS / Python
+.DS_Store
+__pycache__/
+*.pyc
