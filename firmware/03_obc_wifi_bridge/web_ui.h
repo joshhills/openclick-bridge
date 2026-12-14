@@ -51,7 +51,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
 <div class="wrap">
   <h1>OpenClick Bridge <span id="fwBadge" class="pill mut">...</span> <span id="badge" class="pill warn">...</span> <a id="updBadge" class="pill ok" style="display:none;text-decoration:none" href="#otaCard"></a></h1>
   <div class="sub" id="sub">Loading telemetry...</div>
-  <div id="apBanner" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(210,153,34,.16);border:1px solid rgba(210,153,34,.45);color:#e3b341;font-size:13px">Setup Mode (OpenClick-Setup / 192.168.4.1): Enter your 2.4 GHz Wi-Fi credentials below and click Save Wi-Fi &amp; Reboot.</div>
+  <div id="apBanner" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(210,153,34,.16);border:1px solid rgba(210,153,34,.45);color:#e3b341;font-size:13px">Setup Mode (OpenClick-Setup / 192.168.4.1): Enter your 2.4 GHz Wi-Fi credentials below and click Save Wi-Fi &amp; Reboot. <a href="#wifiCard" onclick="document.getElementById('wifiSsidInp').focus()" style="color:#fff;font-weight:700;margin-left:6px">Jump to Wi-Fi Setup &darr;</a></div>
 
   <div class="grid">
     <div class="card">
@@ -60,9 +60,10 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
       <div class="kv"><span>Serial</span><span id="lSer">-</span></div>
       <div class="kv"><span>Firmware / Hardware</span><strong id="lFw">-</strong></div>
       <div class="kv"><span>Battery / Uptime</span><strong id="lBat">-</strong></div>
-      <div class="kv"><span>KeepAlives / Chal / Stop</span><span id="lStats">-</span></div>
+      <div class="kv"><span>KeepAlives / Chal / Resets</span><span id="lStats">-</span></div>
       <div class="row">
         <button class="sm" onclick="post('/api/ble_reconnect?slot=0')">Reconnect</button>
+        <button class="sm" onclick="post('/api/ble_reset?slot=0')">Reset (0x18)</button>
         <button class="sm ghost" onclick="post('/api/ble_sleep?mode=slot_sleep&slot=0')">Disconnect / Sleep 3.5m</button>
       </div>
     </div>
@@ -73,7 +74,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
       <div class="kv"><span>Serial</span><span id="rSer">-</span></div>
       <div class="kv"><span>Firmware / Hardware</span><strong id="rFw">-</strong></div>
       <div class="kv"><span>Battery / Uptime</span><strong id="rBat">-</strong></div>
-      <div class="kv"><span>KeepAlives / Chal / Stop</span><span id="rStats">-</span></div>
+      <div class="kv"><span>KeepAlives / Chal / Resets</span><span id="rStats">-</span></div>
       <div class="row">
         <button class="sm" onclick="post('/api/ble_reconnect?slot=1')">Reconnect</button>
         <button class="sm ghost" onclick="post('/api/ble_sleep?mode=slot_sleep&slot=1')">Disconnect / Sleep 3.5m</button>
@@ -107,6 +108,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
       </div>
       <div class="row">
         <label><input type="checkbox" id="kaChk"> 25s Keep-Alive</label>
+        <label title="Opt-in workaround for D-Lock-expired Left puck: reboots Left every 28s (~4.5s gap) before ~35s mute"><input type="checkbox" id="leftRstChk"> Periodic Left Reset (0x18, opt-in)</label>
         <label><input type="checkbox" id="ledChk"> Board LED</label>
         <label><input type="checkbox" id="rideSlpChk"> Ride-Linked Sleep (60s)</label>
       </div>
@@ -333,7 +335,7 @@ let cfgInitialized = false;
 let liveMap = {};
 let liveHidMap = {};
 let lastSeenSeq = -1;
-let curFwVer = 'v1.1.0';
+let curFwVer = 'v1.1.1';
 const OBC_NAME_MAP = Object.fromEntries(OBC_OPTS);
 const HID_NAME_MAP = Object.fromEntries(HID_OPTS);
 
@@ -484,7 +486,7 @@ function setSlotCard(prefix, p){
   }else{
     batEl.textContent = `${batS} / ${upS}`;
   }
-  document.getElementById(prefix+'Stats').textContent = `${p.keepalives} / ${p.challenges} / ${p.stopped}`;
+  document.getElementById(prefix+'Stats').textContent = `${p.keepalives} / ${p.challenges} / ${p.resets||0}`;
 }
 
 async function post(url){
@@ -503,6 +505,7 @@ async function saveBleCfg(){
   const om = document.getElementById('outModeSel').value;
   const m = document.getElementById('modeSel').value;
   const k = document.getElementById('kaChk').checked ? 1 : 0;
+  const lr = document.getElementById('leftRstChk').checked ? 1 : 0;
   const l = document.getElementById('ledChk').checked ? 1 : 0;
   const lp = document.getElementById('ledPinInp').value;
   const lo = document.getElementById('ledOrdSel').value;
@@ -510,7 +513,7 @@ async function saveBleCfg(){
   const i = document.getElementById('idleSlpSel').value;
   const msg = document.getElementById('cfgMsg');
   cfgInitialized = false;
-  const resp = await fetch(`/api/config?out_mode=${om}&mode=${m}&ka=${k}&led=${l}&led_pin=${lp}&led_order=${lo}&ride_sleep=${r}&idle_sleep=${i}`, {method:'POST'});
+  const resp = await fetch(`/api/config?out_mode=${om}&mode=${m}&ka=${k}&left_rst=${lr}&led=${l}&led_pin=${lp}&led_order=${lo}&ride_sleep=${r}&idle_sleep=${i}`, {method:'POST'});
   const data = await resp.json().catch(()=>({}));
   if(data.rebooting){
     msg.textContent = 'Output mode changed — rebooting ESP32... reloading in 6s';
@@ -618,7 +621,7 @@ async function refresh(){
     }else{
       badge.className='pill bad'; badge.textContent='SCANNING BLE';
     }
-    curFwVer = d.fw_version || 'v1.1.0';
+    curFwVer = d.fw_version || 'v1.1.1';
     document.getElementById('fwBadge').textContent = curFwVer;
     const apBan = document.getElementById('apBanner');
     apBan.style.display = d.wifi.ap_mode ? 'block' : 'none';
@@ -672,6 +675,7 @@ async function refresh(){
       document.getElementById('outModeSel').value = String(d.output_mode_id || 0);
       document.getElementById('modeSel').value = String(d.ble.mode_id);
       document.getElementById('kaChk').checked = !!d.ble.ka_enabled;
+      document.getElementById('leftRstChk').checked = !!d.ble.left_auto_reset;
       document.getElementById('ledChk').checked = !!d.led_enabled;
       document.getElementById('ledPinInp').value = String(d.led_pin !== undefined ? d.led_pin : 21);
       document.getElementById('ledOrdSel').value = String(d.led_order !== undefined ? d.led_order : 0);

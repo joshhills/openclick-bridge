@@ -75,7 +75,8 @@ See [docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md) for the distilled protocol 
   - Connected continuously for `234.4 s` (`~4 minutes`) with `ka=FF0400` writing `ff 04 00` to `0003` every `25 s` (`dt_conn=28.1s, 53.1s, 78.1s, ...`, `ok=1`), zero disconnects.
   - Received 85-byte `ff 03` challenge at `dt_conn=7.9 s` (ignored).
   - Even after the Left puck's blue LED turned off and ~`185 s` of idle time, pressing **`-` on the Left puck ONCE** registered immediately on the **very first press** (`btn=12 dup=10`, PRESS + RELEASE decoded).
-- **Status:** Verified & Complete.
+  - **Empirical Correction (Discovered Later in Cold-Puck Testing):** Both Milestone 2.5 Experiment 2 (`234 s`) and Milestone 3 (`533+ s`) occurred within a few hours of a prior official Zwift connection, while `LEFT (0x0B)` still held a valid time-limited Zwift cloud D-Lock unlock token. Once that token fully expired overnight (~14+ hours offline), `LEFT (0x0B)` muted `23 08` button reporting after its ~35 s post-boot grace window even with `25 s` `ff 04 00` keep-alives (whereas `RIGHT (0x0A)` stayed unmuted with `chal=0`). See Milestone 5.5 below.
+- **Status:** Verified & Complete (with cold-D-Lock caveat noted).
 
 ---
 
@@ -124,3 +125,30 @@ See [docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md) for the distilled protocol 
   - Compiled cleanly at `1,204,962` B (`59%` of 2 MB OTA slot), `59,072` B RAM (`18%`).
   - Verified client-side GitHub Release update checker (`gh_repo` NVS setting defaulting to `joshhills/openclick-bridge`) and live `POST /update` OTA (`app0` -> `app1`), `GET /` (`200 OK`, `28,526 B`), `/api/status` (`fw_version: "v1.0.0"`, `ota_part: "app1"`, `mdns: "openclick-bridge.local"`), and `mock_obc_client.py` mDNS discovery + `AppInfo` + `0x00` ping replies.
   - Exported credential-free release binary `dist/openclick-bridge-v1.0.0-esp32s3.bin` (`YOUR_WIFI_SSID` placeholder verified).
+
+---
+
+### Milestone 5 (`v1.1.0` / `v1.1.1`): Universal Output Modes, Board-Agnostic LED & D-Lock Empirical Fixes
+- **Plug-and-Play Wi-Fi & Prebuilt `.bin` (`v1.0.1`):** NVS `wifi_ssid` / `wifi_pass` persistence seeded from non-placeholder `secrets.h` + `OpenClick-Setup` (`192.168.4.1`) SoftAP fallback on empty NVS or `20 s` STA timeout.
+- **Universal Outputs & Configurable Hardware (`v1.1.0`):**
+  - NVS-persisted Output Mode: `OpenBikeControl (Wi-Fi)`, `Bluetooth Keyboard (BLE HID)` (`NimBLEHIDDevice` `OpenClick Keyboard` with 6KRO keyboard + Consumer media keys), or `Both`.
+  - Configurable WS2812 LED GPIO (`-1` disabled or `0..48`) and color order (`RGB`, `GRB`, etc.).
+- **D-Lock & Dual-Role Empirical Fixes (`v1.1.1`):**
+  - **24/30/31-Byte `FF 05 00 FA/EA 05 <serial...>` Clarification:** Captured raw notifications proving `0x0B` emits 24–31 B vendor status frames starting with `FF 05 00 FA/EA 05` containing its serial—not idle-stop frames. Tightened stopped-frame detection to exact 5-byte `ff 05 00 ea 05` (`stopped: 0`).
+  - **Left Puck (`0x0B`) D-Lock Mute & `0x18` Recovery Verified:** Tested `02 03` / `00 08 00` / `00 08 10` (replied on `0004` with `3E 08 02 10 05`, 75 B `3C 08 00 ...`, `3C 08 10`) and `0100 <- 02 02` (`false`), neither of which unmuted a D-Lock-expired `0x0B` (`2A` 24-byte heartbeats continued while `23 08` stayed muted). Writing a single `0x18` byte to `0003` cleanly rebooted `0x0B` (`reason=531`) and immediately restored `23 08` reporting for `160+ s` across presses before muting again once the blue LED turns off.
+  - **Fix Implemented (`v1.1.1`):** Added opt-in (`left_auto_reset`, **OFF by default**) **28-second Periodic Left Reset (`0x18`, counting from `connectedAtMs`)** with `400 ms` fast reconnect, `FAST_RECONNECT` continuous scan even while `RIGHT` is connected, cached GATT handle reuse (`deleteAttributes = false`, skipping `0x180A`/`0x180F` reads) that preserves `g_lastActivityMs` (so Idle Auto-Sleep still powers down both pucks cleanly), manual `Reset (0x18)` UI button, and `HID_PAIRING` central scan pause (`6 s` / `1.2 s` post-auth) for smooth macOS pairing in `BOTH` mode.
+
+---
+
+### Milestone 5.5: Track 1 Cold-Puck BLE Probes (`04_ble_dlock_probe`)
+- **Sketch:** `firmware/04_ble_dlock_probe/04_ble_dlock_probe.ino` (`591,778` B / `29%` OTA slot)
+- **Test Baseline (`03_obc_wifi_bridge`, `LEFT_ONLY`, `ka=OFF`, `left_rst=OFF` after ~14h offline):**
+  - Left puck (`0x0B`) connected cleanly, emitted `LEFT`/`RIGHT`/`UP`/`DOWN`/`SHIFT_L(-)` (`dt_conn=90–95 s`), then turned off its blue LED and stayed `CONNECTED` (`uptime_s=139`, `keepalives=0`, `challenges=2`, `stopped=0`) while ignoring subsequent presses — proving `25 s ff 04 00` keep-alives did not cause the mute.
+- **Probe A — Full GATT Enumeration (`g`):** Enumerated all 5 services (`0x1800`, `0x1801`, `0x180A`, `0xFC82`, `0x180F`) and subscribed to all 7 Notify/Indicate characteristics (`2a05`, `0002`, `0004`, `0100`, `0101`, `0102`, `2a19`); no hidden services/characteristics exist.
+- **Probe B — `0100`/`0101`/`0102` Sweep (`p`):** After mute, `0100`, `0101`, and `0102` accepted `02 02` and `00 09 00` via WNR (`ok=1`), rejected WR (`ok=0`), and sent zero replies.
+- **Probe C — Plain Disconnect/Reconnect (`d`) & Live `0x2A` Diff Check:**
+  - Plain BLE disconnect + `400 ms` reconnect (no `0x18`) reconnected in `~1.0 s` (`chal=0`), but stayed muted (`btn=0` across `136 s`).
+  - Byte-level diff of `0x2A` confirmed only bytes 12–13 step (`2A 08 03 12 12 12 10 08 28 10 00 18 80 02 -> D8 04 ...`), while `22 05 FF FF FF FF 1F` remains invariant even when buttons are held while muted.
+- **Probe E — Early `0100 <- 02 02` (`5:PRE_0202`) on Fresh `0x18` Boot:** Writing `02 02` (WNR) to `0100` immediately after `RideOn` elicited `[CHAR 0100] hex=[0A]` (`dt_conn=4.1 s`), confirming `0100` is active early in the session, yet `ff 03` (`len=85`, `f3_len=40`) still fired at `dt_conn=8.9 s`.
+- **Probe D/F — `RideOn`-Only + `10 s RideOn` Keep-Alive (`2:RIDEON_ONLY` + `ka=RIDEON`):** Skipping `ff 04 00` produced the same `85 B` (`f3_len=40`) challenge at `dt_conn=8.6 s`; `10 s RideOn` elicited `RideOn` echoes on `0004` + `30 B FF 05 00 FA 05` frames every 10 s, but Left's blue LED still went dark and `btn=0` at `dt_conn=94.8 s`.
+- **Conclusion:** Local BLE bypasses on a cold FW `1.2.0` Left puck (`0x0B`) are exhausted (`0x18` reboot has an unavoidable ~4.5 s physical MCU blackout). Right (`0x0A`) has zero D-Lock and stays alive indefinitely when Left is connected alongside it; Track 2 (`v1.2.0`) will add optional on-device Zwift D-Lock authentication (`/api/d-lock-service/device/authenticate`).

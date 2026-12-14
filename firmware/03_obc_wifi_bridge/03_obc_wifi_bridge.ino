@@ -1,5 +1,5 @@
 /*
- * Milestone 5 (v1.1.0): OpenClick Bridge (Universal Dual-BLE + OBC + BLE HID + OTA)
+ * Milestone 5 (v1.1.1): OpenClick Bridge (Universal Dual-BLE + OBC + BLE HID + OTA)
  * Target: Any ESP32-S3 board (>=4MB Flash, e.g. Waveshare ESP32-S3-Zero, DevKitC, XIAO)
  * Partition Scheme: No FS 4MB (2MB APP x2: app0 / app1 OTA)
  *
@@ -31,7 +31,7 @@
 
 #include "secrets.h"
 
-static constexpr const char* FW_VERSION = "v1.1.0";
+static constexpr const char* FW_VERSION = "v1.1.1";
 
 // ---------------- Hardware & Protocol Constants ----------------
 static constexpr uint16_t ZWIFT_MFR_ID        = 0x094A;
@@ -43,12 +43,16 @@ static constexpr uint16_t HTTP_PORT           = 80;
 static constexpr size_t   MAX_OBC_CLIENTS     = 4;
 static constexpr size_t   MAX_EVENT_LOG       = 25;
 
-static constexpr uint32_t HANDSHAKE_TIMEOUT_MS  = 5000;
-static constexpr uint32_t RECONNECT_DELAY_MS    = 1500;
-static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 25000;
-static constexpr uint32_t BG_SCAN_PERIOD_MS     = 8000;
-static constexpr uint32_t BG_SCAN_BURST_MS      = 2000;
-static constexpr uint32_t DEDUPE_WINDOW_MS      = 25;
+static constexpr uint32_t HANDSHAKE_TIMEOUT_MS      = 5000;
+static constexpr uint32_t RECONNECT_DELAY_MS        = 1500;
+static constexpr uint32_t AUTO_RESET_RECONNECT_MS   = 400UL;
+static constexpr uint32_t FAST_RECONNECT_TIMEOUT_MS = 12000UL;
+static constexpr uint32_t KEEPALIVE_INTERVAL_MS     = 25000;
+static constexpr uint32_t LEFT_PERIODIC_RESET_MS    = 28000UL;   // Opt-in periodic 0x18 reset before ~35s mute
+static constexpr uint32_t AUTO_RESET_MAX_IDLE_MS    = 600000UL;  // Do not auto-reset >10m idle w/o client
+static constexpr uint32_t BG_SCAN_PERIOD_MS       = 8000;
+static constexpr uint32_t BG_SCAN_BURST_MS        = 2000;
+static constexpr uint32_t DEDUPE_WINDOW_MS        = 25;
 static constexpr uint32_t SLEEP_COOLDOWN_MS     = 210000UL;  // 3.5 min so pucks enter deep sleep
 static constexpr uint32_t RIDE_END_GRACE_MS     = 60000UL;   // 60 s after MyWhoosh disconnects
 static constexpr uint32_t WIFI_RETRY_MS         = 10000;
@@ -75,6 +79,7 @@ static const NimBLEUUID CHR_SYNC_TX("00000004-19ca-4651-86e5-fa29dcdd09d1");
 
 static const uint8_t RIDE_ON_BYTES[6]        = {'R', 'i', 'd', 'e', 'O', 'n'};
 static const uint8_t POST_HANDSHAKE_BYTES[3] = {0xFF, 0x04, 0x00};
+static const uint8_t POD_RESET_BYTE[1]       = {0x18};
 
 // OpenBikeControl binary IDs (per whoosh-connect/obc.py)
 static constexpr uint8_t OBC_MSG_PING     = 0x00;
@@ -239,6 +244,12 @@ struct PuckSlot {
     uint32_t keepAlivesSent;
     uint32_t challengesSeen;
     uint32_t stoppedSeen;
+    uint32_t autoResetsSent;
+    uint32_t lastResetSentMs;
+    uint32_t fastReconnectUntilMs;
+    bool     pendingAutoResetReconnect;
+    uint32_t rxFrames;
+    uint32_t btnFrames;
 };
 
 struct ObcClientSlot {
@@ -285,6 +296,7 @@ static uint32_t      g_lastWifiHardResetMs = 0;
 static OutputMode    g_outputMode        = OutputMode::OBC_ONLY;
 static TargetMode    g_targetMode        = TargetMode::DUAL;
 static bool          g_kaEnabled         = true;
+static bool          g_leftAutoReset     = false;
 static bool          g_ledEnabled        = true;
 static int8_t        g_ledPin            = 21;  // -1 = disabled, 0..48 = GPIO
 static uint8_t       g_ledOrder          = 0;   // 0=RGB,1=GRB,2=BGR,3=BRG,4=RBG,5=GBR
@@ -305,6 +317,13 @@ static char                  g_hidPeerMac[18]= "-";
 static uint32_t              g_hidPacketsSent= 0;
 static uint8_t               g_lastKbReport[8] = {};
 static uint8_t               g_lastMediaMask = 0;
+static volatile uint32_t     g_hidPairPauseUntilMs = 0;
+static volatile bool         g_hidStopScanReq      = false;
+static volatile bool         g_hidLogConnect       = false;
+static volatile bool         g_hidLogDisconnect    = false;
+static volatile bool         g_hidLogAuth          = false;
+static volatile int          g_hidLastDiscReason   = 0;
+static volatile bool         g_hidAuthEncrypted    = false;
 
 static PuckSlot      g_pucks[2]          = {};
 static NimBLEScan*   g_pScan             = nullptr;
@@ -321,9 +340,9 @@ static uint32_t      g_lastAppDisconnectMs = 0;
 static size_t        g_prevObcClientCount  = 0;
 
 // OTA state
-static volatile bool g_otaInProgress       = false;
-static bool          g_otaOk               = false;
-static char          g_otaError[96]        = "";
+static volatile bool     g_otaInProgress       = false;
+static bool              g_otaOk               = false;
+static char              g_otaError[96]        = "";
 
 // Per-button deduplication across both BLE slots
 static bool          g_emittedPressed[16]  = {};
@@ -535,6 +554,14 @@ static int16_t combinedBattery() {
         }
     }
     return minBat;
+}
+
+static bool anyLeftButtonHeld() {
+    static const uint8_t leftBits[8] = {0, 1, 2, 3, 8, 9, 10, 11};
+    for (uint8_t b : leftBits) {
+        if (g_emittedPressed[b]) return true;
+    }
+    return false;
 }
 
 static size_t activeObcClientCount() {
@@ -774,6 +801,7 @@ static void loadConfig() {
         g_targetMode = (TargetMode)m;
     }
     g_kaEnabled       = g_prefs.getBool("ka", true);
+    g_leftAutoReset   = g_prefs.getBool("leftrst", false);
     g_ledEnabled      = g_prefs.getBool("led", true);
     int8_t lp         = g_prefs.getChar("led_pin", 21);
     if (lp == -1 || (lp >= 0 && lp <= 48)) {
@@ -819,6 +847,7 @@ static void saveConfig() {
     g_prefs.putUChar("outmode", (uint8_t)g_outputMode);
     g_prefs.putUChar("mode", (uint8_t)g_targetMode);
     g_prefs.putBool("ka", g_kaEnabled);
+    g_prefs.putBool("leftrst", g_leftAutoReset);
     g_prefs.putBool("led", g_ledEnabled);
     g_prefs.putChar("led_pin", g_ledPin);
     g_prefs.putUChar("led_ord", g_ledOrder);
@@ -889,21 +918,31 @@ static const uint8_t HID_REPORT_MAP[] = {
 };
 
 class HidServerCallbacks : public NimBLEServerCallbacks {
-    void onConnect(NimBLEServer* /*pServer*/, NimBLEConnInfo& connInfo) override {
-        g_hidConnCount = g_hidServer ? g_hidServer->getConnectedCount() : 1;
+    void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
+        g_hidConnCount = pServer ? pServer->getConnectedCount() : 1;
         strncpy(g_hidPeerMac, connInfo.getAddress().toString().c_str(), sizeof(g_hidPeerMac) - 1);
         g_hidPeerMac[sizeof(g_hidPeerMac) - 1] = '\0';
-        g_lastActivityMs = millis();
-        Serial.printf("[%8lu ms] [HID] Host connected: %s (hosts=%u)\n",
-                      (unsigned long)millis(), g_hidPeerMac, (unsigned)g_hidConnCount);
+        uint32_t now = millis();
+        g_lastActivityMs      = now;
+        g_hidPairPauseUntilMs = now + 6000UL;
+        g_hidStopScanReq      = true;
+        g_hidLogConnect       = true;
     }
     void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& /*connInfo*/, int reason) override {
         g_hidConnCount = pServer ? pServer->getConnectedCount() : 0;
         if (g_hidConnCount == 0) {
             strcpy(g_hidPeerMac, "-");
         }
-        Serial.printf("[%8lu ms] [HID] Host disconnected (reason=%d, hosts=%u)\n",
-                      (unsigned long)millis(), reason, (unsigned)g_hidConnCount);
+        g_hidPairPauseUntilMs = 0;
+        g_hidLastDiscReason   = reason;
+        g_hidLogDisconnect    = true;
+    }
+    void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+        g_hidAuthEncrypted = connInfo.isEncrypted();
+        if (g_hidAuthEncrypted) {
+            g_hidPairPauseUntilMs = millis() + 1200UL;
+        }
+        g_hidLogAuth = true;
     }
 };
 
@@ -1350,8 +1389,14 @@ static void handleBleFrame(const RxFrame& f) {
     PuckSlot& p = g_pucks[f.slotIdx];
     const uint8_t* d = f.data;
     size_t len = f.len;
+    p.rxFrames++;
+
+    if (len >= 6 && memcmp(d, RIDE_ON_BYTES, 6) == 0) {
+        return;
+    }
 
     if (len >= 3 && d[0] == 0x23 && d[1] == 0x08) {
+        p.btnFrames++;
         uint64_t val = 0;
         if (!decodeVarint(d, len, 2, &val)) return;
         uint16_t mask = (uint16_t)(val & 0xFFFF);
@@ -1417,13 +1462,37 @@ static void handleBleFrame(const RxFrame& f) {
     if (d[0] == 0xFF && len >= 2) {
         if (d[1] == 0x03) {
             p.challengesSeen++;
+            Serial.printf("[%8lu ms] [BLE-%s] [CHALLENGE] ch=%u len=%u (ignored)\n",
+                          (unsigned long)f.tsMs, p.sideName, (unsigned)f.charTag, (unsigned)len);
             return;
         }
-        if (len >= 5 && d[1] == 0x05 && d[2] == 0x00 && (d[3] == 0xEA || d[3] == 0xFA) && d[4] == 0x05) {
+        if (len == 5 && d[1] == 0x05 && d[2] == 0x00 && d[3] == 0xEA && d[4] == 0x05) {
             p.stoppedSeen++;
+            Serial.printf("[%8lu ms] [BLE-%s] [STOPPED] idle window closed (ff 05 00 ea 05)\n",
+                          (unsigned long)f.tsMs, p.sideName);
             return;
         }
+        Serial.printf("[%8lu ms] [BLE-%s] [VENDOR] ch=%u len=%u hex=[",
+                      (unsigned long)f.tsMs, p.sideName, (unsigned)f.charTag, (unsigned)len);
+        size_t nPrint = len < 12 ? len : 12;
+        for (size_t i = 0; i < nPrint; ++i) {
+            Serial.printf("%s%02X", i ? " " : "", d[i]);
+        }
+        Serial.println(len > 12 ? " ...]" : "]");
+        return;
     }
+
+    if (d[0] == 0x2A) {
+        return;
+    }
+
+    Serial.printf("[%8lu ms] [BLE-%s] [RAW] ch=%u len=%u hex=[",
+                  (unsigned long)f.tsMs, p.sideName, (unsigned)f.charTag, (unsigned)len);
+    size_t nPrint = len < 16 ? len : 16;
+    for (size_t i = 0; i < nPrint; ++i) {
+        Serial.printf("%s%02X", i ? " " : "", d[i]);
+    }
+    Serial.println(len > 16 ? " ...]" : "]");
 }
 
 static void drainBleQueue() {
@@ -1444,7 +1513,7 @@ static void readStringChar(NimBLERemoteService* svc, const NimBLEUUID& uuid, cha
     }
 }
 
-static void resetSlotFields(PuckSlot& p, BleState newState) {
+static void resetSlotFields(PuckSlot& p, BleState newState, bool preserveIdentity = false) {
     p.state         = newState;
     p.found         = false;
     p.rideOnAck     = false;
@@ -1453,12 +1522,16 @@ static void resetSlotFields(PuckSlot& p, BleState newState) {
     p.prevMask      = 0xFFFF;
     p.connectedAtMs = 0;
     p.lastBtnAtMs   = 0;
-    p.battery       = -1;
-    strcpy(p.mac, "-");
-    strcpy(p.puckId, "-");
-    strcpy(p.serial, "-");
-    strcpy(p.hwRev, "-");
-    strcpy(p.fwRev, "-");
+    p.rxFrames      = 0;
+    p.btnFrames     = 0;
+    if (!preserveIdentity) {
+        p.battery = -1;
+        strcpy(p.mac, "-");
+        strcpy(p.puckId, "-");
+        strcpy(p.serial, "-");
+        strcpy(p.hwRev, "-");
+        strcpy(p.fwRev, "-");
+    }
 }
 
 static void cleanupSlot(PuckSlot& p, const char* reasonMsg, bool disableAfter) {
@@ -1473,13 +1546,21 @@ static void cleanupSlot(PuckSlot& p, const char* reasonMsg, bool disableAfter) {
     }
     drainBleQueue();
 
+    bool fastMode = (!disableAfter && p.pendingAutoResetReconnect);
     BleState nextState = disableAfter ? BleState::SLOT_OFF : BleState::RECONNECT_WAIT;
-    resetSlotFields(p, nextState);
-    if (!disableAfter) {
+    resetSlotFields(p, nextState, fastMode);
+    if (disableAfter) {
+        p.pendingAutoResetReconnect = false;
+        p.lastResetSentMs           = 0;
+        p.fastReconnectUntilMs      = 0;
+    } else if (fastMode) {
+        p.reconnectAtMs = millis() + AUTO_RESET_RECONNECT_MS;
+        g_lastBgScanMs  = 0;
+    } else {
         p.reconnectAtMs = millis() + RECONNECT_DELAY_MS;
     }
 
-    broadcastObcStatus();
+    if (obcEnabled()) broadcastObcStatus();
     Serial.printf("[%8lu ms] [BLE-%s] %s -> %s\n",
                   (unsigned long)millis(), p.sideName, reasonMsg, bleStateStr(nextState));
 }
@@ -1491,6 +1572,9 @@ static void enterBleSleep(const char* reason, bool permanentPause) {
     g_scanIsContinuous = false;
 
     for (size_t i = 0; i < 2; ++i) {
+        g_pucks[i].pendingAutoResetReconnect = false;
+        g_pucks[i].lastResetSentMs           = 0;
+        g_pucks[i].fastReconnectUntilMs      = 0;
         if (slotEnabled(i) && g_pucks[i].state != BleState::SLOT_OFF) {
             cleanupSlot(g_pucks[i], reason, false);
             g_pucks[i].state = BleState::SCANNING;
@@ -1552,6 +1636,14 @@ static bool connectAndHandshakeSlot(PuckSlot& p) {
         g_hidAdv->stop();
         delay(10);
     }
+    struct HidAdvGuard {
+        ~HidAdvGuard() {
+            if (hidEnabled() && g_hidAdv && g_hidConnCount == 0 && !g_otaInProgress) {
+                g_hidAdv->start();
+            }
+        }
+    } hidAdvGuard;
+
     g_scanIsContinuous = false;
     g_scanModeLabel    = "OFF";
 
@@ -1572,6 +1664,8 @@ static bool connectAndHandshakeSlot(PuckSlot& p) {
     Serial.printf("[%8lu ms] [BLE-%s] Connecting (%02X%02X) mac=%s rssi=%d\n",
                   (unsigned long)millis(), p.sideName, pId[0], pId[1], addr.toString().c_str(), rssi);
 
+    bool fastReconn = (p.pendingAutoResetReconnect && p.client != nullptr && p.serial[0] != '-');
+
     if (!p.client) {
         p.client = NimBLEDevice::createClient();
         p.client->setClientCallbacks(&g_clientCbs[p.slotIdx], false);
@@ -1583,57 +1677,70 @@ static bool connectAndHandshakeSlot(PuckSlot& p) {
     p.disconnected = false;
     p.rideOnAck    = false;
 
-    if (!p.client->connect(addr, true, false, true)) {
-        Serial.printf("[%8lu ms] [BLE-%s] connect() failed\n", (unsigned long)millis(), p.sideName);
-        if (hidEnabled() && g_hidAdv && g_hidConnCount == 0 && !g_otaInProgress) {
-            g_hidAdv->start();
-        }
+    if (!p.client->connect(addr, !fastReconn, false, true)) {
+        Serial.printf("[%8lu ms] [BLE-%s] connect() failed (fast=%d)\n",
+                      (unsigned long)millis(), p.sideName, fastReconn ? 1 : 0);
+        p.pendingAutoResetReconnect = false;
+        p.fastReconnectUntilMs      = 0;
         return false;
-    }
-    if (hidEnabled() && g_hidAdv && g_hidConnCount == 0 && !g_otaInProgress) {
-        g_hidAdv->start();
     }
 
     strncpy(p.mac, addr.toString().c_str(), sizeof(p.mac) - 1);
     snprintf(p.puckId, sizeof(p.puckId), "%02X%02X", pId[0], pId[1]);
 
-    NimBLERemoteService* devInfoSvc = p.client->getService(SVC_DEVICE_INFO);
-    if (devInfoSvc) {
-        readStringChar(devInfoSvc, CHR_SERIAL, p.serial, sizeof(p.serial));
-        readStringChar(devInfoSvc, CHR_HW_REV, p.hwRev, sizeof(p.hwRev));
-        readStringChar(devInfoSvc, CHR_FW_REV, p.fwRev, sizeof(p.fwRev));
-    }
+    if (!fastReconn) {
+        NimBLERemoteService* devInfoSvc = p.client->getService(SVC_DEVICE_INFO);
+        if (devInfoSvc) {
+            readStringChar(devInfoSvc, CHR_SERIAL, p.serial, sizeof(p.serial));
+            readStringChar(devInfoSvc, CHR_HW_REV, p.hwRev, sizeof(p.hwRev));
+            readStringChar(devInfoSvc, CHR_FW_REV, p.fwRev, sizeof(p.fwRev));
+        }
 
-    NimBLERemoteService* batSvc = p.client->getService(SVC_BATTERY);
-    if (batSvc) {
-        p.chrBat = batSvc->getCharacteristic(CHR_BATTERY_LVL);
-        if (p.chrBat && p.chrBat->canRead()) {
-            NimBLEAttValue v = p.chrBat->readValue();
-            if (v.size() >= 1) p.battery = (int16_t)v.data()[0];
+        NimBLERemoteService* batSvc = p.client->getService(SVC_BATTERY);
+        if (batSvc) {
+            p.chrBat = batSvc->getCharacteristic(CHR_BATTERY_LVL);
+            if (p.chrBat && p.chrBat->canRead()) {
+                NimBLEAttValue v = p.chrBat->readValue();
+                if (v.size() >= 1) p.battery = (int16_t)v.data()[0];
+            }
         }
     }
 
     NimBLERemoteService* zwiftSvc = p.client->getService(SVC_ZWIFT_CTRL);
-    if (!zwiftSvc) return false;
+    if (!zwiftSvc) {
+        p.pendingAutoResetReconnect = false;
+        p.fastReconnectUntilMs      = 0;
+        return false;
+    }
 
     NimBLERemoteCharacteristic* chrAsync  = zwiftSvc->getCharacteristic(CHR_ASYNC);
     NimBLERemoteCharacteristic* chrSyncRx = zwiftSvc->getCharacteristic(CHR_SYNC_RX);
     NimBLERemoteCharacteristic* chrSyncTx = zwiftSvc->getCharacteristic(CHR_SYNC_TX);
-    if (!chrAsync || !chrSyncRx || !chrSyncTx) return false;
+    if (!chrAsync || !chrSyncRx || !chrSyncTx) {
+        p.pendingAutoResetReconnect = false;
+        p.fastReconnectUntilMs      = 0;
+        return false;
+    }
 
     p.chrSyncRx = chrSyncRx;
     auto cbAsync  = (p.slotIdx == 0) ? onAsyncSlot0 : onAsyncSlot1;
     auto cbSyncTx = (p.slotIdx == 0) ? onSyncTxSlot0 : onSyncTxSlot1;
 
-    if (!chrAsync->subscribe(true, cbAsync, true)) return false;
-    if (!chrSyncTx->subscribe(false, cbSyncTx, true)) return false;
-    if (!chrSyncRx->writeValue(RIDE_ON_BYTES, sizeof(RIDE_ON_BYTES), false)) return false;
+    if (!chrAsync->subscribe(true, cbAsync, true) ||
+        !chrSyncTx->subscribe(false, cbSyncTx, true) ||
+        !chrSyncRx->writeValue(RIDE_ON_BYTES, sizeof(RIDE_ON_BYTES), false)) {
+        p.pendingAutoResetReconnect = false;
+        p.fastReconnectUntilMs      = 0;
+        return false;
+    }
 
     uint32_t waitStart = millis();
     while (!p.rideOnAck && !p.disconnected && (millis() - waitStart < HANDSHAKE_TIMEOUT_MS)) {
         drainBleQueue();
-        if (g_netServicesReady) {
+        if (g_httpStarted) {
             g_httpServer.handleClient();
+        }
+        if (g_netServicesReady && obcEnabled()) {
             pollObcServer();
         }
         delay(5);
@@ -1649,20 +1756,35 @@ static bool connectAndHandshakeSlot(PuckSlot& p) {
 
     p.connectedAtMs   = millis();
     p.lastKeepAliveMs = p.connectedAtMs;
-    g_lastActivityMs  = p.connectedAtMs;
+    if (!p.pendingAutoResetReconnect) {
+        g_lastActivityMs = p.connectedAtMs;
+    }
+    p.pendingAutoResetReconnect = false;
+    p.lastResetSentMs           = 0;
+    p.fastReconnectUntilMs      = 0;
     p.hasPrevMask     = false;
     p.prevMask        = 0xFFFF;
     p.challengesSeen  = 0;
     p.stoppedSeen     = 0;
     p.keepAlivesSent  = 0;
+    p.rxFrames        = 0;
+    p.btnFrames       = 0;
     p.state           = BleState::CONNECTED;
     updateLed(millis());
-    broadcastObcStatus();
+    if (obcEnabled()) broadcastObcStatus();
 
     Serial.printf("[%8lu ms] [BLE-%s] Ready: id=%s serial=%s fw=%s bat=%d%% (connected=%u)\n",
                   (unsigned long)millis(), p.sideName, p.puckId, p.serial, p.fwRev, (int)p.battery,
                   (unsigned)connectedPuckCount());
     return true;
+}
+
+static bool isHidPairingPauseActive(uint32_t nowMs) {
+    uint32_t untilMs = g_hidPairPauseUntilMs;
+    if (untilMs == 0) return false;
+    if ((int32_t)(untilMs - nowMs) > 0) return true;
+    g_hidPairPauseUntilMs = 0;
+    return false;
 }
 
 static void manageBleScanning(uint32_t nowMs) {
@@ -1672,6 +1794,13 @@ static void manageBleScanning(uint32_t nowMs) {
         if (g_pScan->isScanning()) g_pScan->stop();
         g_scanIsContinuous = false;
         g_scanModeLabel    = g_otaInProgress ? "OTA" : ((g_bleResumeAtMs == 0) ? "PAUSED" : "SLEEP_COOLDOWN");
+        return;
+    }
+
+    if (isHidPairingPauseActive(nowMs)) {
+        if (g_pScan->isScanning()) g_pScan->stop();
+        g_scanIsContinuous = false;
+        g_scanModeLabel    = "HID_PAIRING";
         return;
     }
 
@@ -1707,12 +1836,24 @@ static void manageBleScanning(uint32_t nowMs) {
         return;
     }
 
-    if (connCount == 0) {
-        g_scanModeLabel = "CONTINUOUS";
+    bool fastScanWanted = false;
+    if (slotEnabled(0) && g_pucks[0].state == BleState::SCANNING &&
+        g_pucks[0].slotResumeAtMs == 0 && g_pucks[0].pendingAutoResetReconnect) {
+        if ((int32_t)(g_pucks[0].fastReconnectUntilMs - nowMs) > 0) {
+            fastScanWanted = true;
+        } else {
+            g_pucks[0].pendingAutoResetReconnect = false;
+            g_pucks[0].fastReconnectUntilMs      = 0;
+        }
+    }
+
+    if (connCount == 0 || fastScanWanted) {
+        g_scanModeLabel = fastScanWanted ? "FAST_RECONNECT" : "CONTINUOUS";
         if (!g_pScan->isScanning() || !g_scanIsContinuous) {
             if (g_pScan->isScanning()) g_pScan->stop();
-            g_pScan->setInterval(60);
-            g_pScan->setWindow(30);
+            bool gentleHidAdv = !fastScanWanted && hidEnabled() && g_hidConnCount == 0;
+            g_pScan->setInterval(gentleHidAdv ? 100 : 60);
+            g_pScan->setWindow(gentleHidAdv ? 25 : 30);
             g_pScan->start(0, false);
             g_scanIsContinuous = true;
         }
@@ -1813,6 +1954,8 @@ static void appendSlotJson(String& j, const PuckSlot& p, uint32_t nowMs) {
     j += String(p.challengesSeen);
     j += ",\"stopped\":";
     j += String(p.stoppedSeen);
+    j += ",\"resets\":";
+    j += String(p.autoResetsSent);
     j += "}";
 }
 
@@ -1902,6 +2045,8 @@ static void handleHttpStatus() {
     j += String((uint8_t)g_targetMode);
     j += ",\"ka_enabled\":";
     j += (g_kaEnabled ? "true" : "false");
+    j += ",\"left_auto_reset\":";
+    j += (g_leftAutoReset ? "true" : "false");
     j += ",\"idle_sleep_min\":";
     j += String((unsigned)g_idleSleepMin);
     j += ",\"ride_sleep\":";
@@ -2029,6 +2174,9 @@ static void handleHttpConfig() {
     }
     if (g_httpServer.hasArg("ka")) {
         g_kaEnabled = (g_httpServer.arg("ka").toInt() != 0);
+    }
+    if (g_httpServer.hasArg("left_rst")) {
+        g_leftAutoReset = (g_httpServer.arg("left_rst").toInt() != 0);
     }
     if (g_httpServer.hasArg("led")) {
         g_ledEnabled = (g_httpServer.arg("led").toInt() != 0);
@@ -2167,7 +2315,10 @@ static void handleHttpBleReconnect() {
     for (size_t i = 0; i < 2; ++i) {
         bool targetThis = (slotArg == "all") || (slotArg == String(i));
         if (targetThis && slotEnabled(i)) {
-            g_pucks[i].slotResumeAtMs = 0;
+            g_pucks[i].slotResumeAtMs            = 0;
+            g_pucks[i].pendingAutoResetReconnect = false;
+            g_pucks[i].lastResetSentMs           = 0;
+            g_pucks[i].fastReconnectUntilMs      = 0;
             cleanupSlot(g_pucks[i], "reconnect requested via web UI", false);
         }
     }
@@ -2184,7 +2335,9 @@ static void handleHttpBleSleep() {
         int s = g_httpServer.hasArg("slot") ? g_httpServer.arg("slot").toInt() : -1;
         if (s >= 0 && s <= 1 && slotEnabled((size_t)s)) {
             if (g_pScan && g_pScan->isScanning()) g_pScan->stop();
-        if (g_hidAdv && g_hidAdv->isAdvertising()) g_hidAdv->stop();
+            g_pucks[s].pendingAutoResetReconnect = false;
+            g_pucks[s].lastResetSentMs           = 0;
+            g_pucks[s].fastReconnectUntilMs      = 0;
             cleanupSlot(g_pucks[s], "manual slot disconnect/sleep (3.5m)", false);
             g_pucks[s].state          = BleState::SCANNING;
             g_pucks[s].slotResumeAtMs = millis() + SLEEP_COOLDOWN_MS;
@@ -2193,6 +2346,33 @@ static void handleHttpBleSleep() {
         enterBleSleep("manual sleep (3.5m) via web UI", false);
     }
     g_httpServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleHttpBleReset() {
+    int s = g_httpServer.hasArg("slot") ? g_httpServer.arg("slot").toInt() : 0;
+    if (s < 0 || s > 1) {
+        g_httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid slot\"}");
+        return;
+    }
+    PuckSlot& p = g_pucks[s];
+    if (p.state != BleState::CONNECTED || !p.chrSyncRx) {
+        g_httpServer.send(409, "application/json", "{\"ok\":false,\"error\":\"slot not connected\"}");
+        return;
+    }
+    bool ok = p.chrSyncRx->writeValue(POD_RESET_BYTE, sizeof(POD_RESET_BYTE), false);
+    if (ok) {
+        uint32_t nowMs = millis();
+        p.lastResetSentMs           = nowMs;
+        p.pendingAutoResetReconnect = true;
+        p.fastReconnectUntilMs      = nowMs + FAST_RECONNECT_TIMEOUT_MS;
+        p.autoResetsSent++;
+        g_lastActivityMs = nowMs;
+        Serial.printf("[%8lu ms] [BLE-%s] [RESET] Manual 0x18 reset sent via web UI (total=%lu)\n",
+                      (unsigned long)nowMs, p.sideName, (unsigned long)p.autoResetsSent);
+        g_httpServer.send(200, "application/json", "{\"ok\":true}");
+    } else {
+        g_httpServer.send(500, "application/json", "{\"ok\":false,\"error\":\"0x18 write failed\"}");
+    }
 }
 
 static void handleHttpWifiConfig() {
@@ -2288,6 +2468,7 @@ static void ensureHttpServerStarted() {
     g_httpServer.on("/api/test_btn", HTTP_POST, handleHttpTestBtn);
     g_httpServer.on("/api/ble_reconnect", HTTP_POST, handleHttpBleReconnect);
     g_httpServer.on("/api/ble_sleep", HTTP_POST, handleHttpBleSleep);
+    g_httpServer.on("/api/ble_reset", HTTP_POST, handleHttpBleReset);
     g_httpServer.on("/api/ota", HTTP_POST, handleHttpOtaDone, handleHttpOtaUpload);
     g_httpServer.on("/update", HTTP_POST, handleHttpOtaDone, handleHttpOtaUpload);
     g_httpServer.onNotFound([]() {
@@ -2449,11 +2630,12 @@ void setup() {
         g_pScan->setWindow(30);
         g_pScan->setMaxResults(0);
 
-        Serial.printf("[%8lu ms] [BLE] Initial out=%s mode=%s ka=%d led=%d(pin=%d,%s) idle_slp=%um ride_slp=%d\n",
+        Serial.printf("[%8lu ms] [BLE] Initial out=%s mode=%s ka=%d rst=%d led=%d(pin=%d,%s) idle_slp=%um ride_slp=%d\n",
                       (unsigned long)millis(),
                       outputModeStr(g_outputMode),
                       targetModeStr(g_targetMode),
                       g_kaEnabled ? 1 : 0,
+                      g_leftAutoReset ? 1 : 0,
                       g_ledEnabled ? 1 : 0,
                       (int)g_ledPin,
                       ledOrderName(g_ledOrder),
@@ -2534,6 +2716,31 @@ void loop() {
         return;
     }
 
+    if (g_hidLogConnect) {
+        g_hidLogConnect = false;
+        Serial.printf("[%8lu ms] [HID] Host connected: %s (hosts=%u; pausing central scan 6s for pairing)\n",
+                      (unsigned long)nowMs, g_hidPeerMac, (unsigned)g_hidConnCount);
+    }
+    if (g_hidLogAuth) {
+        g_hidLogAuth = false;
+        Serial.printf("[%8lu ms] [HID] Auth complete (encrypted=%d, peer=%s)\n",
+                      (unsigned long)nowMs, g_hidAuthEncrypted ? 1 : 0, g_hidPeerMac);
+    }
+    if (g_hidLogDisconnect) {
+        g_hidLogDisconnect = false;
+        Serial.printf("[%8lu ms] [HID] Host disconnected (reason=%d, hosts=%u)\n",
+                      (unsigned long)nowMs, g_hidLastDiscReason, (unsigned)g_hidConnCount);
+    }
+    if (g_hidStopScanReq) {
+        g_hidStopScanReq = false;
+        if (g_pScan && g_pScan->isScanning()) {
+            g_pScan->stop();
+        }
+        g_scanIsContinuous = false;
+        g_scanModeLabel    = "HID_PAIRING";
+    }
+
+    bool hidPairing = isHidPairingPauseActive(nowMs);
     drainBleQueue();
 
     if (!g_blePaused) {
@@ -2541,7 +2748,7 @@ void loop() {
             PuckSlot& p = g_pucks[i];
             if (!slotEnabled(i) || p.slotResumeAtMs != 0) continue;
 
-            if (p.state == BleState::SCANNING && p.found) {
+            if (!hidPairing && p.state == BleState::SCANNING && p.found) {
                 if (!connectAndHandshakeSlot(p)) {
                     cleanupSlot(p, "connect/handshake failed", false);
                 }
@@ -2550,15 +2757,34 @@ void loop() {
                     char msg[64];
                     snprintf(msg, sizeof(msg), "BLE disconnected (reason=%d)", p.disconnectReason);
                     cleanupSlot(p, msg, false);
-                } else if (g_kaEnabled && (nowMs - p.lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS)) {
-                    p.lastKeepAliveMs = nowMs;
-                    if (p.chrSyncRx && p.chrSyncRx->writeValue(POST_HANDSHAKE_BYTES, sizeof(POST_HANDSHAKE_BYTES), false)) {
-                        p.keepAlivesSent++;
+                } else {
+                    if (i == 0 && g_leftAutoReset && !hidPairing && !anyLeftButtonHeld()) {
+                        bool withinActiveWindow = (activeOutputClientCount() > 0) ||
+                                                  (nowMs > g_lastActivityMs && (nowMs - g_lastActivityMs < AUTO_RESET_MAX_IDLE_MS));
+                        if (withinActiveWindow &&
+                            p.connectedAtMs > 0 && nowMs > p.connectedAtMs &&
+                            (nowMs - p.connectedAtMs >= LEFT_PERIODIC_RESET_MS) &&
+                            (p.lastResetSentMs == 0 || (nowMs - p.lastResetSentMs >= 10000UL))) {
+                            p.lastResetSentMs = nowMs;
+                            if (p.chrSyncRx && p.chrSyncRx->writeValue(POD_RESET_BYTE, sizeof(POD_RESET_BYTE), false)) {
+                                p.pendingAutoResetReconnect = true;
+                                p.fastReconnectUntilMs      = nowMs + FAST_RECONNECT_TIMEOUT_MS;
+                                p.autoResetsSent++;
+                                Serial.printf("[%8lu ms] [BLE-L] [AUTO-RESET] 28s periodic -> sent 0x18 (total=%lu)\n",
+                                              (unsigned long)nowMs, (unsigned long)p.autoResetsSent);
+                            }
+                        }
+                    }
+                    if (g_kaEnabled && (nowMs - p.lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS)) {
+                        p.lastKeepAliveMs = nowMs;
+                        if (p.chrSyncRx && p.chrSyncRx->writeValue(POST_HANDSHAKE_BYTES, sizeof(POST_HANDSHAKE_BYTES), false)) {
+                            p.keepAlivesSent++;
+                        }
                     }
                 }
             } else if (p.state == BleState::RECONNECT_WAIT) {
                 if ((int32_t)(nowMs - p.reconnectAtMs) >= 0) {
-                    resetSlotFields(p, BleState::SCANNING);
+                    resetSlotFields(p, BleState::SCANNING, p.pendingAutoResetReconnect);
                 }
             }
         }
@@ -2570,16 +2796,21 @@ void loop() {
 
     if (nowMs - g_lastStatusLogMs >= 15000) {
         g_lastStatusLogMs = nowMs;
-        Serial.printf("[%8lu ms] [STATUS] wifi=%s mode=%s scan=%s paused=%d L=%s(%d%%) R=%s(%d%%) obc=%u/%lu\n",
+        Serial.printf("[%8lu ms] [STATUS] wifi=%s out=%s mode=%s scan=%s paused=%d L=%s(%d%%,btn=%lu,rx=%lu) R=%s(%d%%,btn=%lu,rx=%lu) obc=%u/%lu hid=%u/%lu\n",
                       (unsigned long)nowMs,
                       (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString().c_str() : "DOWN",
+                      outputModeStr(g_outputMode),
                       targetModeStr(g_targetMode),
                       g_scanModeLabel,
                       g_blePaused ? 1 : 0,
                       bleStateStr(g_pucks[0].state), (int)g_pucks[0].battery,
+                      (unsigned long)g_pucks[0].btnFrames, (unsigned long)g_pucks[0].rxFrames,
                       bleStateStr(g_pucks[1].state), (int)g_pucks[1].battery,
+                      (unsigned long)g_pucks[1].btnFrames, (unsigned long)g_pucks[1].rxFrames,
                       (unsigned)activeObcClientCount(),
-                      (unsigned long)g_obcPacketsSent);
+                      (unsigned long)g_obcPacketsSent,
+                      (unsigned)g_hidConnCount,
+                      (unsigned long)g_hidPacketsSent);
     }
 
     delay(5);
