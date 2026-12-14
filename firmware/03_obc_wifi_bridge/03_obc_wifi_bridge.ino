@@ -1,17 +1,17 @@
 /*
- * Milestone 4 (v1.0.1): OpenClick Bridge (Concurrent Dual-BLE + Auto-Sleep + OTA)
- * Target: Waveshare ESP32-S3-Zero (ESP32-S3, 4MB Flash, 2MB QSPI PSRAM, WS2812 on GPIO21 RGB)
+ * Milestone 5 (v1.1.0): OpenClick Bridge (Universal Dual-BLE + OBC + BLE HID + OTA)
+ * Target: Any ESP32-S3 board (>=4MB Flash, e.g. Waveshare ESP32-S3-Zero, DevKitC, XIAO)
  * Partition Scheme: No FS 4MB (2MB APP x2: app0 / app1 OTA)
  *
- * Independent open-source Wi-Fi + Concurrent Dual-BLE OpenBikeControl Bridge:
+ * Independent open-source Universal OpenBikeControl & BLE HID Keyboard Bridge:
  *   - Two independent NimBLE 2.6.0 client slots (Slot 0 = Left 0x0B, Slot 1 = Right 0x0A)
  *     with per-puck bitmask ownership (0x0F0F Left, 0xF0F0 Right) when both connected.
  *   - Duty-cycled background scan (2.0 s burst every 8.0 s) when 1 of 2 slots is empty.
- *   - Smart Battery Auto-Sleep & 3.5-min Scan Cooldown (210 s): disconnects pucks after
- *     idle timeout (default 10 min) or 60 s after the OpenBikeControl app closes, then
- *     holds BLE scan quiet for 210 s so controllers enter micro-amp deep sleep.
- *   - Wi-Fi watchdog (60 s hard disconnect+reconnect, 5 min offline reboot).
- *   - Browser Wi-Fi OTA (POST /update & /api/ota) + NVS-persisted LED toggle + Presets.
+ *   - Universal Output Modes (NVS-persisted): OpenBikeControl (Wi-Fi), Bluetooth Keyboard
+ *     (BLE HID via NimBLEHIDDevice), or Both simultaneously.
+ *   - Board-agnostic WS2812 RGB status LED GPIO pin (-1 = disabled, or 0..48) and color order.
+ *   - Smart Battery Auto-Sleep & 3.5-min Scan Cooldown (210 s), Wi-Fi NVS + OpenClick-Setup SoftAP,
+ *     and Browser Wi-Fi OTA (POST /update & /api/ota).
  */
 
 #include <Arduino.h>
@@ -22,6 +22,8 @@
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <NimBLEDevice.h>
+#include <NimBLEHIDDevice.h>
+#include <HIDTypes.h>
 #include <esp_mac.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -29,10 +31,9 @@
 
 #include "secrets.h"
 
-static constexpr const char* FW_VERSION = "v1.0.1";
+static constexpr const char* FW_VERSION = "v1.1.0";
 
 // ---------------- Hardware & Protocol Constants ----------------
-static constexpr uint8_t  LED_PIN             = 21;
 static constexpr uint16_t ZWIFT_MFR_ID        = 0x094A;
 static constexpr uint8_t  TYPE_CLICK_V2_RIGHT = 0x0A;
 static constexpr uint8_t  TYPE_CLICK_V2_LEFT  = 0x0B;
@@ -99,10 +100,93 @@ static constexpr uint8_t OBC_STEER_RIGHT = 0x19;
 static constexpr uint8_t OBC_CAMERA      = 0x40;
 static constexpr uint8_t OBC_HUD         = 0x44;
 
+enum class OutputMode : uint8_t {
+    OBC_ONLY = 0,
+    HID_ONLY = 1,
+    BOTH     = 2
+};
+
 enum class TargetMode : uint8_t {
     DUAL       = 0,
     LEFT_ONLY  = 1,
     RIGHT_ONLY = 2
+};
+
+// Compact 1-byte BLE HID Action IDs (stored per-button in NVS "hidmap")
+static constexpr uint8_t HID_ACT_NONE       = 0;
+static constexpr uint8_t HID_ACT_PLUS       = 1;   // Shift + '=' (+)
+static constexpr uint8_t HID_ACT_EQUAL      = 2;   // '='
+static constexpr uint8_t HID_ACT_MINUS      = 3;   // '-'
+static constexpr uint8_t HID_ACT_PERIOD     = 4;   // '.' (Rouvy Shift Up)
+static constexpr uint8_t HID_ACT_COMMA      = 5;   // ',' (Rouvy Shift Down)
+static constexpr uint8_t HID_ACT_I          = 6;   // 'I' (Intensity +)
+static constexpr uint8_t HID_ACT_K          = 7;   // 'K' (Intensity -)
+static constexpr uint8_t HID_ACT_UP         = 8;
+static constexpr uint8_t HID_ACT_DOWN       = 9;
+static constexpr uint8_t HID_ACT_LEFT       = 10;
+static constexpr uint8_t HID_ACT_RIGHT      = 11;
+static constexpr uint8_t HID_ACT_SPACE      = 12;
+static constexpr uint8_t HID_ACT_ENTER      = 13;
+static constexpr uint8_t HID_ACT_ESC        = 14;
+static constexpr uint8_t HID_ACT_TAB        = 15;
+static constexpr uint8_t HID_ACT_C          = 16;  // 'C' (Camera / Chat)
+static constexpr uint8_t HID_ACT_M          = 17;  // 'M' (Map / Menu)
+static constexpr uint8_t HID_ACT_H          = 18;  // 'H' (HUD)
+static constexpr uint8_t HID_ACT_1          = 19;  // '1' (Cam 1)
+static constexpr uint8_t HID_ACT_3          = 20;  // '3' (Cam 3)
+static constexpr uint8_t HID_ACT_G          = 21;  // 'G' (Graph)
+static constexpr uint8_t HID_ACT_F10        = 22;  // F10 (Screenshot)
+static constexpr uint8_t HID_ACT_KP_PLUS    = 23;  // Keypad +
+static constexpr uint8_t HID_ACT_KP_MINUS   = 24;  // Keypad -
+static constexpr uint8_t HID_ACT_VOL_UP     = 25;  // Consumer Volume Up
+static constexpr uint8_t HID_ACT_VOL_DOWN   = 26;  // Consumer Volume Down
+static constexpr uint8_t HID_ACT_MUTE       = 27;  // Consumer Mute
+static constexpr uint8_t HID_ACT_PLAY_PAUSE = 28;  // Consumer Play/Pause
+static constexpr uint8_t HID_ACT_NEXT_TRACK = 29;  // Consumer Next Track
+static constexpr uint8_t HID_ACT_PREV_TRACK = 30;  // Consumer Prev Track
+static constexpr uint8_t HID_ACT_TV_MENU    = 31;  // Consumer Menu (Apple TV / iPad)
+static constexpr uint8_t HID_ACT_MAX        = 31;
+
+struct HidKeySpec {
+    uint8_t     kind;  // 0=NONE, 1=Keyboard HID usage, 2=Consumer Control bitmask
+    uint8_t     mod;   // Modifier bitmask (0x02 = Left Shift)
+    uint8_t     code;  // USB HID usage ID or Consumer bitmask
+    const char* name;
+};
+
+static const HidKeySpec HID_SPECS[HID_ACT_MAX + 1] = {
+    {0, 0x00, 0x00, "NONE"},
+    {1, 0x02, 0x2E, "+"},
+    {1, 0x00, 0x2E, "="},
+    {1, 0x00, 0x2D, "-"},
+    {1, 0x00, 0x37, "."},
+    {1, 0x00, 0x36, ","},
+    {1, 0x00, 0x0C, "I"},
+    {1, 0x00, 0x0E, "K"},
+    {1, 0x00, 0x52, "UP"},
+    {1, 0x00, 0x51, "DOWN"},
+    {1, 0x00, 0x50, "LEFT"},
+    {1, 0x00, 0x4F, "RIGHT"},
+    {1, 0x00, 0x2C, "SPACE"},
+    {1, 0x00, 0x28, "ENTER"},
+    {1, 0x00, 0x29, "ESC"},
+    {1, 0x00, 0x2B, "TAB"},
+    {1, 0x00, 0x06, "C"},
+    {1, 0x00, 0x10, "M"},
+    {1, 0x00, 0x0B, "H"},
+    {1, 0x00, 0x1E, "1"},
+    {1, 0x00, 0x20, "3"},
+    {1, 0x00, 0x0A, "G"},
+    {1, 0x00, 0x43, "F10"},
+    {1, 0x00, 0x57, "KP_+"},
+    {1, 0x00, 0x56, "KP_-"},
+    {2, 0x00, 0x01, "VOL_UP"},
+    {2, 0x00, 0x02, "VOL_DOWN"},
+    {2, 0x00, 0x04, "MUTE"},
+    {2, 0x00, 0x08, "PLAY_PAUSE"},
+    {2, 0x00, 0x10, "NEXT_TRACK"},
+    {2, 0x00, 0x20, "PREV_TRACK"},
+    {2, 0x00, 0x40, "TV_MENU"},
 };
 
 enum class BleState : uint8_t {
@@ -198,13 +282,29 @@ static uint32_t      g_lastWifiCheckMs     = 0;
 static uint32_t      g_wifiDownSinceMs     = 0;
 static uint32_t      g_lastWifiHardResetMs = 0;
 
+static OutputMode    g_outputMode        = OutputMode::OBC_ONLY;
 static TargetMode    g_targetMode        = TargetMode::DUAL;
 static bool          g_kaEnabled         = true;
 static bool          g_ledEnabled        = true;
+static int8_t        g_ledPin            = 21;  // -1 = disabled, 0..48 = GPIO
+static uint8_t       g_ledOrder          = 0;   // 0=RGB,1=GRB,2=BGR,3=BRG,4=RBG,5=GBR
 static uint8_t       g_idleSleepMin      = 10;
 static bool          g_rideLinkedSleep   = true;
 static char          g_ghRepo[64]        = "joshhills/openclick-bridge";
 static uint8_t       g_btnMap[16]        = {};
+static uint8_t       g_hidMap[16]        = {};
+
+// BLE HID Peripheral state
+static NimBLEServer*         g_hidServer     = nullptr;
+static NimBLEHIDDevice*      g_hid           = nullptr;
+static NimBLECharacteristic* g_hidInputKb    = nullptr;
+static NimBLECharacteristic* g_hidInputMedia = nullptr;
+static NimBLEAdvertising*    g_hidAdv        = nullptr;
+static volatile uint8_t      g_hidConnCount  = 0;
+static char                  g_hidPeerMac[18]= "-";
+static uint32_t              g_hidPacketsSent= 0;
+static uint8_t               g_lastKbReport[8] = {};
+static uint8_t               g_lastMediaMask = 0;
 
 static PuckSlot      g_pucks[2]          = {};
 static NimBLEScan*   g_pScan             = nullptr;
@@ -260,6 +360,69 @@ static const uint8_t DEFAULT_BTN_MAP[16] = {
     OBC_NONE,        // 14: POWERUP_R
     OBC_NONE         // 15: ONOFF_R
 };
+
+static const uint8_t DEFAULT_HID_MAP[16] = {
+    HID_ACT_LEFT,    // 0: LEFT
+    HID_ACT_UP,      // 1: UP
+    HID_ACT_RIGHT,   // 2: RIGHT
+    HID_ACT_DOWN,    // 3: DOWN
+    HID_ACT_ENTER,   // 4: A
+    HID_ACT_ESC,     // 5: B
+    HID_ACT_C,       // 6: Y
+    HID_ACT_M,       // 7: Z
+    HID_ACT_MINUS,   // 8: SHIFT_L (-)
+    HID_ACT_NONE,    // 9: SHIFT_DN_L
+    HID_ACT_NONE,    // 10: POWERUP_L
+    HID_ACT_NONE,    // 11: ONOFF_L
+    HID_ACT_PLUS,    // 12: SHIFT_R (+)
+    HID_ACT_NONE,    // 13: SHIFT_DN_R
+    HID_ACT_NONE,    // 14: POWERUP_R
+    HID_ACT_NONE     // 15: ONOFF_R
+};
+
+static bool obcEnabled() { return g_outputMode == OutputMode::OBC_ONLY || g_outputMode == OutputMode::BOTH; }
+static bool hidEnabled() { return g_outputMode == OutputMode::HID_ONLY || g_outputMode == OutputMode::BOTH; }
+
+static const char* outputModeStr(OutputMode m) {
+    switch (m) {
+        case OutputMode::OBC_ONLY: return "OBC_ONLY";
+        case OutputMode::HID_ONLY: return "HID_ONLY";
+        case OutputMode::BOTH:     return "BOTH";
+        default:                   return "OBC_ONLY";
+    }
+}
+
+static bool isValidHidAction(uint8_t id) {
+    return id <= HID_ACT_MAX;
+}
+
+static const char* hidActionName(uint8_t id) {
+    return (id <= HID_ACT_MAX) ? HID_SPECS[id].name : "NONE";
+}
+
+static rgb_led_color_order_t ledColorOrderEnum(uint8_t idx) {
+    switch (idx) {
+        case 0:  return LED_COLOR_ORDER_RGB;
+        case 1:  return LED_COLOR_ORDER_GRB;
+        case 2:  return LED_COLOR_ORDER_BGR;
+        case 3:  return LED_COLOR_ORDER_BRG;
+        case 4:  return LED_COLOR_ORDER_RBG;
+        case 5:  return LED_COLOR_ORDER_GBR;
+        default: return LED_COLOR_ORDER_RGB;
+    }
+}
+
+static const char* ledOrderName(uint8_t idx) {
+    switch (idx) {
+        case 0:  return "RGB";
+        case 1:  return "GRB";
+        case 2:  return "BGR";
+        case 3:  return "BRG";
+        case 4:  return "RBG";
+        case 5:  return "GBR";
+        default: return "RGB";
+    }
+}
 
 static const char* buttonName(uint8_t bit) {
     switch (bit) {
@@ -382,6 +545,13 @@ static size_t activeObcClientCount() {
     return n;
 }
 
+static size_t activeOutputClientCount() {
+    size_t n = 0;
+    if (obcEnabled()) n += activeObcClientCount();
+    if (hidEnabled()) n += (size_t)g_hidConnCount;
+    return n;
+}
+
 static void pushEvent(const char* src, const char* puckBtn, const char* obcAct, bool pressed) {
     EventLogEntry& e = g_events[g_eventHead];
     e.seq     = ++g_eventSeq;
@@ -410,12 +580,14 @@ static void jsonEscapeAppend(String& out, const char* s) {
     }
 }
 
-// ---------------- WS2812 RGB LED (GPIO21, RGB Order) ----------------
+// ---------------- WS2812 RGB LED (Configurable GPIO & Order) ----------------
 static void setLed(uint8_t r, uint8_t g, uint8_t b) {
-    rgbLedWriteOrdered(LED_PIN, LED_COLOR_ORDER_RGB, r, g, b);
+    if (g_ledPin < 0 || g_ledPin > 48) return;
+    rgbLedWriteOrdered((uint8_t)g_ledPin, ledColorOrderEnum(g_ledOrder), r, g, b);
 }
 
 static void updateLed(uint32_t nowMs) {
+    if (g_ledPin < 0 || g_ledPin > 48) return;
     if (!g_ledEnabled) {
         setLed(0, 0, 0);
         return;
@@ -426,7 +598,7 @@ static void updateLed(uint32_t nowMs) {
         return;
     }
     if (nowMs < g_ledPulseUntilMs) {
-        setLed(0, 48, 48);  // Cyan flash on OBC button transmission
+        setLed(0, 48, 48);  // Cyan flash on output transmission
         return;
     }
     if (g_apModeActive) {
@@ -434,7 +606,7 @@ static void updateLed(uint32_t nowMs) {
         setLed(on ? 24 : 0, 0, on ? 32 : 0);  // Slow magenta blink: OpenClick-Setup SoftAP
         return;
     }
-    if (WiFi.status() != WL_CONNECTED) {
+    if (obcEnabled() && WiFi.status() != WL_CONNECTED) {
         bool on = ((nowMs / 400) % 2) == 0;
         setLed(on ? 20 : 0, on ? 20 : 0, on ? 20 : 0);
         return;
@@ -448,10 +620,10 @@ static void updateLed(uint32_t nowMs) {
         return;
     }
     if (connectedPuckCount() > 0) {
-        if (activeObcClientCount() > 0) {
-            setLed(0, 32, 0);   // Green: fully bridged
+        if (activeOutputClientCount() > 0) {
+            setLed(0, 32, 0);   // Green: fully bridged (OBC or BLE HID host)
         } else {
-            setLed(40, 20, 0);  // Amber: Click connected, waiting for MyWhoosh
+            setLed(40, 20, 0);  // Amber: Click connected, waiting for app/host
         }
         return;
     }
@@ -461,6 +633,7 @@ static void updateLed(uint32_t nowMs) {
 // ---------------- NVS Config & Presets ----------------
 static void resetDefaultMap() {
     memcpy(g_btnMap, DEFAULT_BTN_MAP, sizeof(g_btnMap));
+    memcpy(g_hidMap, DEFAULT_HID_MAP, sizeof(g_hidMap));
 }
 
 static bool isValidRepoSlug(const String& s) {
@@ -485,12 +658,52 @@ static void applyPreset(const String& preset) {
     if (preset == "swap_shift") {
         g_btnMap[12] = OBC_SHIFT_DOWN;
         g_btnMap[8]  = OBC_SHIFT_UP;
+        g_hidMap[12] = HID_ACT_MINUS;
+        g_hidMap[8]  = HID_ACT_PLUS;
     } else if (preset == "right_emergency") {
         g_btnMap[12] = OBC_SHIFT_UP;
         g_btnMap[6]  = OBC_SHIFT_UP;    // Y -> SHIFT_UP
         g_btnMap[5]  = OBC_SHIFT_DOWN;  // B -> SHIFT_DOWN
         g_btnMap[7]  = OBC_STEER_LEFT;  // Z -> STEER_LEFT
         g_btnMap[4]  = OBC_STEER_RIGHT; // A -> STEER_RIGHT
+        g_hidMap[12] = HID_ACT_PLUS;
+        g_hidMap[6]  = HID_ACT_PLUS;
+        g_hidMap[5]  = HID_ACT_MINUS;
+        g_hidMap[7]  = HID_ACT_LEFT;
+        g_hidMap[4]  = HID_ACT_RIGHT;
+    } else if (preset == "zwift_kb") {
+        g_hidMap[12] = HID_ACT_PLUS;    // + -> Zwift gear up (+)
+        g_hidMap[8]  = HID_ACT_MINUS;   // - -> Zwift gear down (-)
+        g_hidMap[0]  = HID_ACT_LEFT;
+        g_hidMap[1]  = HID_ACT_UP;
+        g_hidMap[2]  = HID_ACT_RIGHT;
+        g_hidMap[3]  = HID_ACT_DOWN;
+        g_hidMap[4]  = HID_ACT_SPACE;   // A -> PowerUp / ActionBar
+        g_hidMap[5]  = HID_ACT_ESC;     // B -> Menu / Back
+        g_hidMap[6]  = HID_ACT_3;       // Y -> Camera 3
+        g_hidMap[7]  = HID_ACT_ENTER;   // Z -> Select / U-turn prompt
+    } else if (preset == "rouvy_kb") {
+        g_hidMap[12] = HID_ACT_PERIOD;  // + -> '.' (Rouvy virtual shift up)
+        g_hidMap[8]  = HID_ACT_COMMA;   // - -> ',' (Rouvy virtual shift down)
+        g_hidMap[0]  = HID_ACT_LEFT;
+        g_hidMap[1]  = HID_ACT_UP;
+        g_hidMap[2]  = HID_ACT_RIGHT;
+        g_hidMap[3]  = HID_ACT_DOWN;
+        g_hidMap[4]  = HID_ACT_SPACE;   // A
+        g_hidMap[5]  = HID_ACT_ESC;     // B
+        g_hidMap[6]  = HID_ACT_C;       // Y -> Camera
+        g_hidMap[7]  = HID_ACT_M;       // Z -> Map / Menu
+    } else if (preset == "media") {
+        g_hidMap[12] = HID_ACT_VOL_UP;
+        g_hidMap[8]  = HID_ACT_VOL_DOWN;
+        g_hidMap[1]  = HID_ACT_VOL_UP;
+        g_hidMap[3]  = HID_ACT_VOL_DOWN;
+        g_hidMap[0]  = HID_ACT_PREV_TRACK;
+        g_hidMap[2]  = HID_ACT_NEXT_TRACK;
+        g_hidMap[4]  = HID_ACT_PLAY_PAUSE;
+        g_hidMap[5]  = HID_ACT_MUTE;
+        g_hidMap[6]  = HID_ACT_SPACE;
+        g_hidMap[7]  = HID_ACT_ESC;
     }
 }
 
@@ -552,12 +765,24 @@ static void loadConfig() {
         Serial.println("[WIFI] No Wi-Fi credentials in NVS (secrets.h has placeholder)");
     }
 
+    uint8_t om = g_prefs.getUChar("outmode", (uint8_t)OutputMode::OBC_ONLY);
+    if (om <= (uint8_t)OutputMode::BOTH) {
+        g_outputMode = (OutputMode)om;
+    }
     uint8_t m = g_prefs.getUChar("mode", (uint8_t)TargetMode::DUAL);
     if (m <= (uint8_t)TargetMode::RIGHT_ONLY) {
         g_targetMode = (TargetMode)m;
     }
     g_kaEnabled       = g_prefs.getBool("ka", true);
     g_ledEnabled      = g_prefs.getBool("led", true);
+    int8_t lp         = g_prefs.getChar("led_pin", 21);
+    if (lp == -1 || (lp >= 0 && lp <= 48)) {
+        g_ledPin = lp;
+    }
+    uint8_t lo        = g_prefs.getUChar("led_ord", 0);
+    if (lo <= 5) {
+        g_ledOrder = lo;
+    }
     g_rideLinkedSleep = g_prefs.getBool("rideslp", true);
     uint8_t slp       = g_prefs.getUChar("idleslp", 10);
     if (slp == 0 || slp == 5 || slp == 10 || slp == 15 || slp == 30) {
@@ -578,19 +803,220 @@ static void loadConfig() {
             }
         }
     }
+    if (g_prefs.getBytesLength("hidmap") == sizeof(stored)) {
+        g_prefs.getBytes("hidmap", stored, sizeof(stored));
+        for (size_t i = 0; i < 16; ++i) {
+            if (isValidHidAction(stored[i])) {
+                g_hidMap[i] = stored[i];
+            }
+        }
+    }
     g_prefs.end();
 }
 
 static void saveConfig() {
     if (!g_prefs.begin("clickbridge", false)) return;
+    g_prefs.putUChar("outmode", (uint8_t)g_outputMode);
     g_prefs.putUChar("mode", (uint8_t)g_targetMode);
     g_prefs.putBool("ka", g_kaEnabled);
     g_prefs.putBool("led", g_ledEnabled);
+    g_prefs.putChar("led_pin", g_ledPin);
+    g_prefs.putUChar("led_ord", g_ledOrder);
     g_prefs.putBool("rideslp", g_rideLinkedSleep);
     g_prefs.putUChar("idleslp", g_idleSleepMin);
     g_prefs.putString("ghrepo", g_ghRepo);
     g_prefs.putBytes("btnmap", g_btnMap, sizeof(g_btnMap));
+    g_prefs.putBytes("hidmap", g_hidMap, sizeof(g_hidMap));
     g_prefs.end();
+}
+
+// ---------------- BLE HID Keyboard Profile ----------------
+static const uint8_t HID_REPORT_MAP[] = {
+    // Report ID 1: Standard Keyboard (8-byte boot/input report)
+    USAGE_PAGE(1),      0x01,       // Generic Desktop Controls
+    USAGE(1),           0x06,       // Keyboard
+    COLLECTION(1),      0x01,       // Application
+    REPORT_ID(1),       0x01,       //   Report ID (1)
+    USAGE_PAGE(1),      0x07,       //   Keyboard/Keypad
+    USAGE_MINIMUM(1),   0xE0,       //   Left Control
+    USAGE_MAXIMUM(1),   0xE7,       //   Right GUI
+    LOGICAL_MINIMUM(1), 0x00,
+    LOGICAL_MAXIMUM(1), 0x01,
+    REPORT_SIZE(1),     0x01,
+    REPORT_COUNT(1),    0x08,
+    HIDINPUT(1),        0x02,       //   Modifier byte
+    REPORT_COUNT(1),    0x01,
+    REPORT_SIZE(1),     0x08,
+    HIDINPUT(1),        0x01,       //   Reserved byte
+    REPORT_COUNT(1),    0x05,
+    REPORT_SIZE(1),     0x01,
+    USAGE_PAGE(1),      0x08,       //   LEDs
+    USAGE_MINIMUM(1),   0x01,
+    USAGE_MAXIMUM(1),   0x05,
+    HIDOUTPUT(1),       0x02,       //   LED output report
+    REPORT_COUNT(1),    0x01,
+    REPORT_SIZE(1),     0x03,
+    HIDOUTPUT(1),       0x01,       //   LED padding
+    REPORT_COUNT(1),    0x06,
+    REPORT_SIZE(1),     0x08,
+    LOGICAL_MINIMUM(1), 0x00,
+    LOGICAL_MAXIMUM(1), 0x65,
+    USAGE_PAGE(1),      0x07,       //   Keyboard/Keypad
+    USAGE_MINIMUM(1),   0x00,
+    USAGE_MAXIMUM(1),   0x65,
+    HIDINPUT(1),        0x00,       //   Keycodes (6 bytes)
+    END_COLLECTION(0),
+
+    // Report ID 2: Consumer Control (1-byte bitmask for media & TV menu)
+    USAGE_PAGE(1),      0x0C,       // Consumer
+    USAGE(1),           0x01,       // Consumer Control
+    COLLECTION(1),      0x01,       // Application
+    REPORT_ID(1),       0x02,       //   Report ID (2)
+    LOGICAL_MINIMUM(1), 0x00,
+    LOGICAL_MAXIMUM(1), 0x01,
+    REPORT_SIZE(1),     0x01,
+    REPORT_COUNT(1),    0x08,
+    USAGE(1),           0xE9,       //   bit 0: Volume Up
+    USAGE(1),           0xEA,       //   bit 1: Volume Down
+    USAGE(1),           0xE2,       //   bit 2: Mute
+    USAGE(1),           0xCD,       //   bit 3: Play/Pause
+    USAGE(1),           0xB5,       //   bit 4: Next Track
+    USAGE(1),           0xB6,       //   bit 5: Prev Track
+    USAGE(1),           0x40,       //   bit 6: Menu
+    USAGE(1),           0xB7,       //   bit 7: Stop
+    HIDINPUT(1),        0x02,
+    END_COLLECTION(0)
+};
+
+class HidServerCallbacks : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer* /*pServer*/, NimBLEConnInfo& connInfo) override {
+        g_hidConnCount = g_hidServer ? g_hidServer->getConnectedCount() : 1;
+        strncpy(g_hidPeerMac, connInfo.getAddress().toString().c_str(), sizeof(g_hidPeerMac) - 1);
+        g_hidPeerMac[sizeof(g_hidPeerMac) - 1] = '\0';
+        g_lastActivityMs = millis();
+        Serial.printf("[%8lu ms] [HID] Host connected: %s (hosts=%u)\n",
+                      (unsigned long)millis(), g_hidPeerMac, (unsigned)g_hidConnCount);
+    }
+    void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& /*connInfo*/, int reason) override {
+        g_hidConnCount = pServer ? pServer->getConnectedCount() : 0;
+        if (g_hidConnCount == 0) {
+            strcpy(g_hidPeerMac, "-");
+        }
+        Serial.printf("[%8lu ms] [HID] Host disconnected (reason=%d, hosts=%u)\n",
+                      (unsigned long)millis(), reason, (unsigned)g_hidConnCount);
+    }
+};
+
+static HidServerCallbacks g_hidServerCbs;
+
+static void initBleHidKeyboard() {
+    if (!hidEnabled()) return;
+
+    NimBLEDevice::setSecurityAuth(true, false, true);
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+
+    g_hidServer = NimBLEDevice::createServer();
+    g_hidServer->setCallbacks(&g_hidServerCbs, false);
+    g_hidServer->advertiseOnDisconnect(true);
+
+    g_hid = new NimBLEHIDDevice(g_hidServer);
+    g_hidInputKb    = g_hid->getInputReport(1);
+    g_hidInputMedia = g_hid->getInputReport(2);
+    g_hid->getOutputReport(1);
+
+    g_hid->setManufacturer("OpenClick Bridge");
+    g_hid->setPnp(0x02, 0xE502, 0xA111, 0x0110);
+    g_hid->setHidInfo(0x00, 0x01);
+    g_hid->setReportMap(const_cast<uint8_t*>(HID_REPORT_MAP), sizeof(HID_REPORT_MAP));
+    g_hid->setBatteryLevel(100);
+
+    g_hidServer->start();
+
+    g_hidAdv = NimBLEDevice::getAdvertising();
+    g_hidAdv->setAppearance(HID_KEYBOARD);
+    g_hidAdv->addServiceUUID(g_hid->getHidService()->getUUID());
+    g_hidAdv->setName("OpenClick Keyboard");
+    g_hidAdv->enableScanResponse(true);
+    g_hidAdv->start();
+
+    Serial.printf("[%8lu ms] [HID] Advertising BLE keyboard \"OpenClick Keyboard\"\n", (unsigned long)millis());
+}
+
+static void sendHidReportFromState() {
+    if (!hidEnabled() || !g_hidInputKb || !g_hidInputMedia) return;
+
+    uint8_t kb[8]   = {};
+    uint8_t media   = 0;
+    size_t  keyIdx  = 2;
+
+    for (uint8_t bit = 0; bit < 16; ++bit) {
+        if (!g_emittedPressed[bit]) continue;
+        uint8_t act = g_hidMap[bit];
+        if (!isValidHidAction(act) || act == HID_ACT_NONE) continue;
+        const HidKeySpec& sp = HID_SPECS[act];
+        if (sp.kind == 1) {
+            kb[0] |= sp.mod;
+            bool dup = false;
+            for (size_t k = 2; k < keyIdx; ++k) {
+                if (kb[k] == sp.code) { dup = true; break; }
+            }
+            if (!dup && keyIdx < sizeof(kb)) {
+                kb[keyIdx++] = sp.code;
+            }
+        } else if (sp.kind == 2) {
+            media |= sp.code;
+        }
+    }
+
+    if (g_hidConnCount == 0) {
+        memcpy(g_lastKbReport, kb, sizeof(kb));
+        g_lastMediaMask = media;
+        return;
+    }
+
+    bool sent = false;
+    if (memcmp(kb, g_lastKbReport, sizeof(kb)) != 0) {
+        memcpy(g_lastKbReport, kb, sizeof(kb));
+        g_hidInputKb->setValue(kb, sizeof(kb));
+        g_hidInputKb->notify();
+        sent = true;
+    }
+    if (media != g_lastMediaMask) {
+        g_lastMediaMask = media;
+        g_hidInputMedia->setValue(&media, 1);
+        g_hidInputMedia->notify();
+        sent = true;
+    }
+    if (sent) {
+        g_hidPacketsSent++;
+        g_ledPulseUntilMs = millis() + 100;
+    }
+}
+
+static void sendHidSingleTap(uint8_t hidAct) {
+    if (!hidEnabled() || g_hidConnCount == 0 || !isValidHidAction(hidAct) || hidAct == HID_ACT_NONE) return;
+    const HidKeySpec& sp = HID_SPECS[hidAct];
+    if (sp.kind == 1 && g_hidInputKb) {
+        uint8_t kb[8] = {sp.mod, 0x00, sp.code, 0, 0, 0, 0, 0};
+        g_hidInputKb->setValue(kb, sizeof(kb));
+        g_hidInputKb->notify();
+        delay(45);
+        memset(kb, 0, sizeof(kb));
+        g_hidInputKb->setValue(kb, sizeof(kb));
+        g_hidInputKb->notify();
+        g_hidPacketsSent += 2;
+        g_ledPulseUntilMs = millis() + 100;
+    } else if (sp.kind == 2 && g_hidInputMedia) {
+        uint8_t m = sp.code;
+        g_hidInputMedia->setValue(&m, 1);
+        g_hidInputMedia->notify();
+        delay(45);
+        m = 0;
+        g_hidInputMedia->setValue(&m, 1);
+        g_hidInputMedia->notify();
+        g_hidPacketsSent += 2;
+        g_ledPulseUntilMs = millis() + 100;
+    }
 }
 
 // ---------------- OpenBikeControl Protocol & TCP Server ----------------
@@ -876,14 +1302,19 @@ static bool emitButtonEdge(uint8_t slotIdx, uint8_t bit, bool pressed, uint32_t 
     g_lastActivityMs = nowMs;
 
     uint8_t obcId = g_btnMap[bit];
+    uint8_t hidId = g_hidMap[bit];
     const char* srcTag = (slotIdx == 0) ? "BLE-L" : "BLE-R";
-    Serial.printf("[%8lu ms] [%s] %-7s %-10s -> %s (0x%02X)\n",
+    const char* actStr = (g_outputMode == OutputMode::HID_ONLY)
+                             ? hidActionName(hidId)
+                             : ((obcEnabled() && obcId != OBC_NONE) ? obcActionName(obcId) : hidActionName(hidId));
+
+    Serial.printf("[%8lu ms] [%s] %-7s %-10s -> OBC:%s HID:%s\n",
                   (unsigned long)nowMs, srcTag,
                   pressed ? "PRESS" : "RELEASE",
-                  buttonName(bit), obcActionName(obcId), obcId);
+                  buttonName(bit), obcActionName(obcId), hidActionName(hidId));
 
-    pushEvent(srcTag, buttonName(bit), obcActionName(obcId), pressed);
-    if (obcId != OBC_NONE && *pairCount < 16) {
+    pushEvent(srcTag, buttonName(bit), actStr, pressed);
+    if (obcEnabled() && obcId != OBC_NONE && *pairCount < 16) {
         pairs[(*pairCount) * 2]     = obcId;
         pairs[(*pairCount) * 2 + 1] = pressed ? 0x01 : 0x00;
         (*pairCount)++;
@@ -895,15 +1326,21 @@ static void releaseSlotHeldButtons(PuckSlot& p) {
     if (!p.hasPrevMask || p.prevMask == 0xFFFF) return;
     uint8_t pairs[32];
     size_t pairCount = 0;
+    bool anyEdge = false;
     uint32_t nowMs = millis();
 
     for (uint8_t bit = 0; bit < 16; ++bit) {
         if (((p.prevMask >> bit) & 1U) == 0 && !otherSlotHoldsBit(p.slotIdx, bit)) {
-            emitButtonEdge(p.slotIdx, bit, false, nowMs, pairs, &pairCount);
+            if (emitButtonEdge(p.slotIdx, bit, false, nowMs, pairs, &pairCount)) {
+                anyEdge = true;
+            }
         }
     }
-    if (pairCount > 0) {
+    if (pairCount > 0 && obcEnabled()) {
         broadcastObcButtons(pairs, pairCount);
+    }
+    if (anyEdge && hidEnabled()) {
+        sendHidReportFromState();
     }
     p.prevMask = 0xFFFF;
 }
@@ -936,6 +1373,7 @@ static void handleBleFrame(const RxFrame& f) {
 
         uint8_t pairs[32];
         size_t pairCount = 0;
+        bool anyEdge = false;
 
         for (uint8_t bit = 0; bit < 16; ++bit) {
             if (changed & (1U << bit)) {
@@ -944,12 +1382,17 @@ static void handleBleFrame(const RxFrame& f) {
                     continue;
                 }
                 bool pressed = ((mask >> bit) & 1U) == 0;
-                emitButtonEdge(p.slotIdx, bit, pressed, f.tsMs, pairs, &pairCount);
+                if (emitButtonEdge(p.slotIdx, bit, pressed, f.tsMs, pairs, &pairCount)) {
+                    anyEdge = true;
+                }
             }
         }
         p.prevMask = mask;
-        if (pairCount > 0) {
+        if (pairCount > 0 && obcEnabled()) {
             broadcastObcButtons(pairs, pairCount);
+        }
+        if (anyEdge && hidEnabled()) {
+            sendHidReportFromState();
         }
         return;
     }
@@ -961,7 +1404,11 @@ static void handleBleFrame(const RxFrame& f) {
             if (pct != p.battery) {
                 p.battery = pct;
                 Serial.printf("[%8lu ms] [BAT-%s] %d%%\n", (unsigned long)f.tsMs, p.sideName, (int)pct);
-                broadcastObcStatus();
+                if (obcEnabled()) broadcastObcStatus();
+                if (hidEnabled() && g_hid) {
+                    int16_t cb = combinedBattery();
+                    if (cb >= 0 && cb <= 100) g_hid->setBatteryLevel((uint8_t)cb, g_hidConnCount > 0);
+                }
             }
         }
         return;
@@ -1101,6 +1548,10 @@ static bool connectAndHandshakeSlot(PuckSlot& p) {
         g_pScan->stop();
         delay(20);
     }
+    if (hidEnabled() && g_hidAdv && g_hidAdv->isAdvertising()) {
+        g_hidAdv->stop();
+        delay(10);
+    }
     g_scanIsContinuous = false;
     g_scanModeLabel    = "OFF";
 
@@ -1134,7 +1585,13 @@ static bool connectAndHandshakeSlot(PuckSlot& p) {
 
     if (!p.client->connect(addr, true, false, true)) {
         Serial.printf("[%8lu ms] [BLE-%s] connect() failed\n", (unsigned long)millis(), p.sideName);
+        if (hidEnabled() && g_hidAdv && g_hidConnCount == 0 && !g_otaInProgress) {
+            g_hidAdv->start();
+        }
         return false;
+    }
+    if (hidEnabled() && g_hidAdv && g_hidConnCount == 0 && !g_otaInProgress) {
+        g_hidAdv->start();
     }
 
     strncpy(p.mac, addr.toString().c_str(), sizeof(p.mac) - 1);
@@ -1282,16 +1739,16 @@ static void manageBleScanning(uint32_t nowMs) {
 static void manageAutoSleep(uint32_t nowMs) {
     if (g_otaInProgress) return;
 
-    size_t curObc = activeObcClientCount();
-    if (curObc > 0 && g_prevObcClientCount == 0) {
+    size_t curOut = activeOutputClientCount();
+    if (curOut > 0 && g_prevObcClientCount == 0) {
         g_lastAppDisconnectMs = 0;
         if (g_blePaused && g_bleResumeAtMs != 0) {
-            resumeBleFromSleep("OBC app connected");
+            resumeBleFromSleep("client connected");
         }
-    } else if (curObc == 0 && g_prevObcClientCount > 0) {
+    } else if (curOut == 0 && g_prevObcClientCount > 0) {
         g_lastAppDisconnectMs = nowMs;
     }
-    g_prevObcClientCount = curObc;
+    g_prevObcClientCount = curOut;
 
     if (g_blePaused) {
         if (g_bleResumeAtMs != 0 && (int32_t)(nowMs - g_bleResumeAtMs) >= 0) {
@@ -1300,7 +1757,7 @@ static void manageAutoSleep(uint32_t nowMs) {
         return;
     }
 
-    if (connectedPuckCount() == 0 || curObc > 0) {
+    if (connectedPuckCount() == 0 || curOut > 0) {
         return;
     }
 
@@ -1408,9 +1865,19 @@ static void handleHttpStatus() {
     jsonEscapeAppend(j, g_ghRepo);
     j += "\",\"free_heap\":";
     j += String(ESP.getFreeHeap());
+    j += ",\"output_mode\":\"";
+    j += outputModeStr(g_outputMode);
+    j += "\",\"output_mode_id\":";
+    j += String((uint8_t)g_outputMode);
     j += ",\"led_enabled\":";
     j += (g_ledEnabled ? "true" : "false");
-    j += ",\"uptime_ms\":";
+    j += ",\"led_pin\":";
+    j += String((int)g_ledPin);
+    j += ",\"led_order\":";
+    j += String((unsigned)g_ledOrder);
+    j += ",\"led_order_name\":\"";
+    j += ledOrderName(g_ledOrder);
+    j += "\",\"uptime_ms\":";
     j += String(nowMs);
 
     j += ",\"wifi\":{\"mode\":\"";
@@ -1459,7 +1926,9 @@ static void handleHttpStatus() {
     appendSlotJson(j, g_pucks[1], nowMs);
     j += "}";
 
-    j += ",\"obc\":{\"port\":";
+    j += ",\"obc\":{\"enabled\":";
+    j += (obcEnabled() ? "true" : "false");
+    j += ",\"port\":";
     j += String(OBC_TCP_PORT);
     j += ",\"packets_sent\":";
     j += String(g_obcPacketsSent);
@@ -1482,6 +1951,20 @@ static void handleHttpStatus() {
     }
     j += "]}";
 
+    j += ",\"hid\":{\"enabled\":";
+    j += (hidEnabled() ? "true" : "false");
+    j += ",\"name\":\"OpenClick Keyboard\",\"connected\":";
+    j += ((hidEnabled() && g_hidConnCount > 0) ? "true" : "false");
+    j += ",\"conn_count\":";
+    j += String((unsigned)g_hidConnCount);
+    j += ",\"advertising\":";
+    j += ((hidEnabled() && g_hidAdv && g_hidAdv->isAdvertising()) ? "true" : "false");
+    j += ",\"peer\":\"";
+    jsonEscapeAppend(j, g_hidPeerMac);
+    j += "\",\"packets_sent\":";
+    j += String(g_hidPacketsSent);
+    j += "}";
+
     j += ",\"map\":{";
     const uint8_t shownBits[10] = {12, 8, 0, 2, 1, 3, 4, 5, 6, 7};
     for (size_t i = 0; i < 10; ++i) {
@@ -1491,6 +1974,15 @@ static void handleHttpStatus() {
         j += String(b);
         j += "\":";
         j += String(g_btnMap[b]);
+    }
+    j += "},\"hid_map\":{";
+    for (size_t i = 0; i < 10; ++i) {
+        if (i > 0) j += ",";
+        uint8_t b = shownBits[i];
+        j += "\"";
+        j += String(b);
+        j += "\":";
+        j += String(g_hidMap[b]);
     }
     j += "}";
 
@@ -1519,7 +2011,15 @@ static void handleHttpStatus() {
 }
 
 static void handleHttpConfig() {
-    bool changedMode = false;
+    bool changedMode    = false;
+    bool changedOutMode = false;
+    if (g_httpServer.hasArg("out_mode")) {
+        int om = g_httpServer.arg("out_mode").toInt();
+        if (om >= 0 && om <= 2 && om != (int)g_outputMode) {
+            g_outputMode   = (OutputMode)om;
+            changedOutMode = true;
+        }
+    }
     if (g_httpServer.hasArg("mode")) {
         int m = g_httpServer.arg("mode").toInt();
         if (m >= 0 && m <= 2 && m != (int)g_targetMode) {
@@ -1532,8 +2032,23 @@ static void handleHttpConfig() {
     }
     if (g_httpServer.hasArg("led")) {
         g_ledEnabled = (g_httpServer.arg("led").toInt() != 0);
-        updateLed(millis());
     }
+    if (g_httpServer.hasArg("led_pin")) {
+        int lp = g_httpServer.arg("led_pin").toInt();
+        if (lp == -1 || (lp >= 0 && lp <= 48)) {
+            if (g_ledPin >= 0 && g_ledPin <= 48 && lp != g_ledPin) {
+                setLed(0, 0, 0);
+            }
+            g_ledPin = (int8_t)lp;
+        }
+    }
+    if (g_httpServer.hasArg("led_order")) {
+        int lo = g_httpServer.arg("led_order").toInt();
+        if (lo >= 0 && lo <= 5) {
+            g_ledOrder = (uint8_t)lo;
+        }
+    }
+    updateLed(millis());
     if (g_httpServer.hasArg("ride_sleep")) {
         g_rideLinkedSleep = (g_httpServer.arg("ride_sleep").toInt() != 0);
     }
@@ -1565,8 +2080,23 @@ static void handleHttpConfig() {
                 g_btnMap[bit] = (uint8_t)v;
             }
         }
+        String hkey = "hid_" + String(bit);
+        if (g_httpServer.hasArg(hkey)) {
+            int hv = g_httpServer.arg(hkey).toInt();
+            if (hv >= 0 && hv <= HID_ACT_MAX && isValidHidAction((uint8_t)hv)) {
+                g_hidMap[bit] = (uint8_t)hv;
+            }
+        }
     }
     saveConfig();
+    if (changedOutMode) {
+        Serial.printf("[%8lu ms] [CFG] Output mode changed to %s; rebooting...\n",
+                      (unsigned long)millis(), outputModeStr(g_outputMode));
+        g_httpServer.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
+        delay(350);
+        ESP.restart();
+        return;
+    }
     if (changedMode) {
         applyTargetModeToSlots();
     }
@@ -1574,29 +2104,56 @@ static void handleHttpConfig() {
 }
 
 static void handleHttpTestBtn() {
-    if (!g_httpServer.hasArg("obc")) {
-        g_httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"missing obc\"}");
-        return;
-    }
-    int obcId = g_httpServer.arg("obc").toInt();
-    if (obcId <= 0 || obcId > 255 || !isValidObcAction((uint8_t)obcId)) {
-        g_httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid obc\"}");
-        return;
-    }
+    uint8_t obcId  = OBC_NONE;
+    uint8_t hidId  = HID_ACT_NONE;
+    const char* btnLbl = "VIRTUAL";
 
-    uint8_t id = (uint8_t)obcId;
-    uint8_t pressPair[2] = {id, 0x01};
-    uint8_t relPair[2]   = {id, 0x00};
+    if (g_httpServer.hasArg("bit")) {
+        int b = g_httpServer.arg("bit").toInt();
+        if (b < 0 || b >= 16) {
+            g_httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid bit\"}");
+            return;
+        }
+        obcId  = g_btnMap[b];
+        hidId  = g_hidMap[b];
+        btnLbl = buttonName((uint8_t)b);
+    } else if (g_httpServer.hasArg("obc")) {
+        int id = g_httpServer.arg("obc").toInt();
+        if (id <= 0 || id > 255 || !isValidObcAction((uint8_t)id)) {
+            g_httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid obc\"}");
+            return;
+        }
+        obcId = (uint8_t)id;
+    } else {
+        g_httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"missing bit or obc\"}");
+        return;
+    }
 
     g_lastActivityMs = millis();
-    broadcastObcButtons(pressPair, 1);
-    pushEvent("WEB", "VIRTUAL", obcActionName(id), true);
-    delay(60);
-    broadcastObcButtons(relPair, 1);
-    pushEvent("WEB", "VIRTUAL", obcActionName(id), false);
+    const char* actLbl = (g_outputMode == OutputMode::HID_ONLY)
+                             ? hidActionName(hidId)
+                             : ((obcEnabled() && obcId != OBC_NONE) ? obcActionName(obcId) : hidActionName(hidId));
 
-    Serial.printf("[%8lu ms] [WEB] Virtual OBC button %s (0x%02X)\n",
-                  (unsigned long)millis(), obcActionName(id), id);
+    if (obcEnabled() && obcId != OBC_NONE) {
+        uint8_t pressPair[2] = {obcId, 0x01};
+        broadcastObcButtons(pressPair, 1);
+    }
+    pushEvent("WEB", btnLbl, actLbl, true);
+
+    if (hidEnabled() && hidId != HID_ACT_NONE) {
+        sendHidSingleTap(hidId);
+    } else {
+        delay(60);
+    }
+
+    if (obcEnabled() && obcId != OBC_NONE) {
+        uint8_t relPair[2] = {obcId, 0x00};
+        broadcastObcButtons(relPair, 1);
+    }
+    pushEvent("WEB", btnLbl, actLbl, false);
+
+    Serial.printf("[%8lu ms] [WEB] Virtual %-10s -> OBC:%s HID:%s\n",
+                  (unsigned long)millis(), btnLbl, obcActionName(obcId), hidActionName(hidId));
     g_httpServer.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -1627,6 +2184,7 @@ static void handleHttpBleSleep() {
         int s = g_httpServer.hasArg("slot") ? g_httpServer.arg("slot").toInt() : -1;
         if (s >= 0 && s <= 1 && slotEnabled((size_t)s)) {
             if (g_pScan && g_pScan->isScanning()) g_pScan->stop();
+        if (g_hidAdv && g_hidAdv->isAdvertising()) g_hidAdv->stop();
             cleanupSlot(g_pucks[s], "manual slot disconnect/sleep (3.5m)", false);
             g_pucks[s].state          = BleState::SCANNING;
             g_pucks[s].slotResumeAtMs = millis() + SLEEP_COOLDOWN_MS;
@@ -1674,6 +2232,7 @@ static void handleHttpOtaUpload() {
         g_otaError[0]   = '\0';
 
         if (g_pScan && g_pScan->isScanning()) g_pScan->stop();
+        if (g_hidAdv && g_hidAdv->isAdvertising()) g_hidAdv->stop();
         for (size_t i = 0; i < 2; ++i) {
             if (g_pucks[i].state == BleState::CONNECTED || g_pucks[i].state == BleState::CONNECTING) {
                 cleanupSlot(g_pucks[i], "OTA update starting", false);
@@ -1769,25 +2328,29 @@ static void startNetworkServicesIfReady() {
                   WiFi.RSSI());
 
     if (MDNS.begin("openclick-bridge")) {
-        MDNS.addService("openbikecontrol", "tcp", OBC_TCP_PORT);
-        MDNS.addServiceTxt("openbikecontrol", "tcp", "version", "1");
-        MDNS.addServiceTxt("openbikecontrol", "tcp", "id", (const char*)g_deviceId);
-        MDNS.addServiceTxt("openbikecontrol", "tcp", "name", "OpenClick Bridge");
-        MDNS.addServiceTxt("openbikecontrol", "tcp", "service-uuids", "d273f680-d548-419d-b9d1-fa0472345229");
-        MDNS.addServiceTxt("openbikecontrol", "tcp", "manufacturer", "openclick-bridge");
-        MDNS.addServiceTxt("openbikecontrol", "tcp", "model", "ESP32-S3 OpenBikeControl Bridge");
-
+        if (obcEnabled()) {
+            MDNS.addService("openbikecontrol", "tcp", OBC_TCP_PORT);
+            MDNS.addServiceTxt("openbikecontrol", "tcp", "version", "1");
+            MDNS.addServiceTxt("openbikecontrol", "tcp", "id", (const char*)g_deviceId);
+            MDNS.addServiceTxt("openbikecontrol", "tcp", "name", "OpenClick Bridge");
+            MDNS.addServiceTxt("openbikecontrol", "tcp", "service-uuids", "d273f680-d548-419d-b9d1-fa0472345229");
+            MDNS.addServiceTxt("openbikecontrol", "tcp", "manufacturer", "openclick-bridge");
+            MDNS.addServiceTxt("openbikecontrol", "tcp", "model", "ESP32-S3 OpenBikeControl Bridge");
+        }
         MDNS.addService("http", "tcp", HTTP_PORT);
-        Serial.printf("[%8lu ms] [MDNS] Advertising _openbikecontrol._tcp:%u & _http._tcp:%u (openclick-bridge.local)\n",
-                      (unsigned long)millis(), OBC_TCP_PORT, HTTP_PORT);
+        Serial.printf("[%8lu ms] [MDNS] Advertising openclick-bridge.local (_http._tcp:%u%s)\n",
+                      (unsigned long)millis(), HTTP_PORT,
+                      obcEnabled() ? " & _openbikecontrol._tcp:36867" : "");
     } else {
         Serial.printf("[%8lu ms] [MDNS] MDNS.begin failed\n", (unsigned long)millis());
     }
 
-    g_obcServer.begin();
-    g_obcServer.setNoDelay(true);
-    Serial.printf("[%8lu ms] [OBC] TCP server listening on port %u\n",
-                  (unsigned long)millis(), OBC_TCP_PORT);
+    if (obcEnabled()) {
+        g_obcServer.begin();
+        g_obcServer.setNoDelay(true);
+        Serial.printf("[%8lu ms] [OBC] TCP server listening on port %u\n",
+                      (unsigned long)millis(), OBC_TCP_PORT);
+    }
 
     ensureHttpServerStarted();
     Serial.printf("[%8lu ms] [HTTP] Web UI listening on http://%s/ (http://openclick-bridge.local/)\n",
@@ -1798,8 +2361,6 @@ static void startNetworkServicesIfReady() {
 
 // ---------------- Arduino Setup & Loop ----------------
 void setup() {
-    setLed(20, 20, 20);  // Brief white on power-up before NVS LED pref loads
-
     Serial.begin(115200);
     uint32_t t0 = millis();
     while (!Serial && (millis() - t0 < 2000)) {
@@ -1815,7 +2376,7 @@ void setup() {
 
     Serial.println();
     Serial.println("============================================================");
-    Serial.printf("  OpenClick Bridge %s (Dual-BLE + Auto-Sleep + OTA)\n", FW_VERSION);
+    Serial.printf("  OpenClick Bridge %s (Universal Dual-BLE + OBC/HID + OTA)\n", FW_VERSION);
     Serial.println("============================================================");
     Serial.printf("Device ID: %s | Partition: %s | MAC: %02x:%02x:%02x:%02x:%02x:%02x\n",
                   g_deviceId,
@@ -1830,6 +2391,9 @@ void setup() {
     g_pucks[1].sideName     = "R";
 
     loadConfig();
+    if (g_ledEnabled && g_ledPin >= 0) {
+        setLed(20, 20, 20);  // Brief white on power-up using configured GPIO & color order
+    }
     updateLed(millis());
     for (size_t i = 0; i < 2; ++i) {
         g_pucks[i].slotResumeAtMs = 0;
@@ -1841,7 +2405,11 @@ void setup() {
 
     // Wi-Fi STA setup (KEEP WiFi.setSleep(true) for Wi-Fi + Dual-BLE coexistence!)
     if (g_wifiSsid[0] == '\0') {
-        startSetupAp("no Wi-Fi credentials in NVS");
+        if (obcEnabled()) {
+            startSetupAp("no Wi-Fi credentials in NVS");
+        } else {
+            Serial.println("[WIFI] HID-only mode with no saved Wi-Fi; running standalone BLE HID");
+        }
     } else {
         WiFi.mode(WIFI_STA);
         WiFi.setSleep(true);
@@ -1850,22 +2418,29 @@ void setup() {
         Serial.printf("[%8lu ms] [WIFI] Connecting to SSID \"%s\"...\n", (unsigned long)millis(), g_wifiSsid);
         WiFi.begin(g_wifiSsid, g_wifiPass);
 
+        uint32_t waitLimitMs = obcEnabled() ? WIFI_BOOT_TIMEOUT_MS : 10000UL;
         uint32_t wifiWaitStart = millis();
-        while (WiFi.status() != WL_CONNECTED && (millis() - wifiWaitStart < WIFI_BOOT_TIMEOUT_MS)) {
+        while (WiFi.status() != WL_CONNECTED && (millis() - wifiWaitStart < waitLimitMs)) {
             updateLed(millis());
             delay(100);
         }
         if (WiFi.status() == WL_CONNECTED) {
             startNetworkServicesIfReady();
-        } else {
+        } else if (obcEnabled()) {
             startSetupAp("STA connect timeout (20s)");
+        } else {
+            Serial.println("[WIFI] STA offline in HID-only mode; continuing standalone BLE HID");
         }
     }
 
     // NimBLE setup (skip during SoftAP provisioning to conserve RAM and avoid 2.4 GHz AP interference)
     if (!g_apModeActive) {
-        NimBLEDevice::init("");
+        NimBLEDevice::init(hidEnabled() ? "OpenClick Keyboard" : "");
         NimBLEDevice::setPower(9);
+
+        if (hidEnabled()) {
+            initBleHidKeyboard();
+        }
 
         g_pScan = NimBLEDevice::getScan();
         g_pScan->setScanCallbacks(&g_scanCallbacks, false);
@@ -1874,11 +2449,14 @@ void setup() {
         g_pScan->setWindow(30);
         g_pScan->setMaxResults(0);
 
-        Serial.printf("[%8lu ms] [BLE] Initial mode=%s ka=%d led=%d idle_slp=%um ride_slp=%d\n",
+        Serial.printf("[%8lu ms] [BLE] Initial out=%s mode=%s ka=%d led=%d(pin=%d,%s) idle_slp=%um ride_slp=%d\n",
                       (unsigned long)millis(),
+                      outputModeStr(g_outputMode),
                       targetModeStr(g_targetMode),
                       g_kaEnabled ? 1 : 0,
                       g_ledEnabled ? 1 : 0,
+                      (int)g_ledPin,
+                      ledOrderName(g_ledOrder),
                       (unsigned)g_idleSleepMin,
                       g_rideLinkedSleep ? 1 : 0);
     }
@@ -1906,34 +2484,40 @@ void loop() {
         return;
     }
 
-    if (WiFi.status() == WL_CONNECTED) {
-        g_wifiDownSinceMs     = 0;
-        g_lastWifiHardResetMs = 0;
-        startNetworkServicesIfReady();
-    } else {
-        if (g_wifiDownSinceMs == 0) {
-            g_wifiDownSinceMs = nowMs;
-        }
-        uint32_t downMs = nowMs - g_wifiDownSinceMs;
-        if (downMs >= WIFI_REBOOT_OFFLINE_MS) {
-            Serial.printf("[%8lu ms] [WIFI] Offline >5 min; rebooting cleanly...\n", (unsigned long)nowMs);
-            delay(100);
-            ESP.restart();
-        } else if (downMs >= WIFI_HARD_RESET_MS &&
-                   (g_lastWifiHardResetMs == 0 || (nowMs - g_lastWifiHardResetMs >= WIFI_HARD_RESET_MS))) {
-            g_lastWifiHardResetMs = nowMs;
-            g_lastWifiCheckMs     = nowMs;
-            Serial.printf("[%8lu ms] [WIFI] Offline >60s; forcing clean WiFi.disconnect(true) + reconnect\n",
-                          (unsigned long)nowMs);
-            WiFi.disconnect(true);
-            delay(100);
-            WiFi.mode(WIFI_STA);
-            WiFi.setSleep(true);
-            WiFi.setHostname("openclick-bridge");
-            WiFi.begin(g_wifiSsid, g_wifiPass);
-        } else if (nowMs - g_lastWifiCheckMs >= WIFI_RETRY_MS) {
+    if (g_wifiSsid[0] != '\0') {
+        if (WiFi.status() == WL_CONNECTED) {
+            g_wifiDownSinceMs     = 0;
+            g_lastWifiHardResetMs = 0;
+            startNetworkServicesIfReady();
+        } else if (obcEnabled()) {
+            if (g_wifiDownSinceMs == 0) {
+                g_wifiDownSinceMs = nowMs;
+            }
+            uint32_t downMs = nowMs - g_wifiDownSinceMs;
+            if (downMs >= WIFI_REBOOT_OFFLINE_MS) {
+                Serial.printf("[%8lu ms] [WIFI] Offline >5 min; rebooting cleanly...\n", (unsigned long)nowMs);
+                delay(100);
+                ESP.restart();
+            } else if (downMs >= WIFI_HARD_RESET_MS &&
+                       (g_lastWifiHardResetMs == 0 || (nowMs - g_lastWifiHardResetMs >= WIFI_HARD_RESET_MS))) {
+                g_lastWifiHardResetMs = nowMs;
+                g_lastWifiCheckMs     = nowMs;
+                Serial.printf("[%8lu ms] [WIFI] Offline >60s; forcing clean WiFi.disconnect(true) + reconnect\n",
+                              (unsigned long)nowMs);
+                WiFi.disconnect(true);
+                delay(100);
+                WiFi.mode(WIFI_STA);
+                WiFi.setSleep(true);
+                WiFi.setHostname("openclick-bridge");
+                WiFi.begin(g_wifiSsid, g_wifiPass);
+            } else if (nowMs - g_lastWifiCheckMs >= WIFI_RETRY_MS) {
+                g_lastWifiCheckMs = nowMs;
+                Serial.printf("[%8lu ms] [WIFI] Reconnecting to \"%s\"...\n", (unsigned long)nowMs, g_wifiSsid);
+                WiFi.reconnect();
+            }
+        } else if (nowMs - g_lastWifiCheckMs >= 30000UL) {
+            // In HID-only mode, retry gently in the background and never reboot mid-ride
             g_lastWifiCheckMs = nowMs;
-            Serial.printf("[%8lu ms] [WIFI] Reconnecting to \"%s\"...\n", (unsigned long)nowMs, g_wifiSsid);
             WiFi.reconnect();
         }
     }
@@ -1941,7 +2525,7 @@ void loop() {
     if (g_httpStarted) {
         g_httpServer.handleClient();
     }
-    if (g_netServicesReady) {
+    if (g_netServicesReady && obcEnabled()) {
         pollObcServer();
     }
 

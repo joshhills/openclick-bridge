@@ -25,8 +25,8 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
   .bad{background:rgba(248,81,73,.2);color:#ff7b72}
   .mut{background:rgba(139,152,165,.18);color:#8b98a5}
   .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
-  button,select,input[type="file"],input[type="text"],input[type="password"]{background:#24303d;color:var(--txt);border:1px solid #38485a;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;max-width:100%}
-  input[type="text"],input[type="password"]{cursor:text}
+  button,select,input[type="file"],input[type="text"],input[type="password"],input[type="number"]{background:#24303d;color:var(--txt);border:1px solid #38485a;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;max-width:100%}
+  input[type="text"],input[type="password"],input[type="number"]{cursor:text}
   button:hover{border-color:var(--acc)}
   button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
   button.ghost{background:#151c24;border-color:#2e3a48}
@@ -81,15 +81,25 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
     </div>
 
     <div class="card">
-      <h2>Wi-Fi, Power &amp; OBC (36867)</h2>
+      <h2>Wi-Fi, Power &amp; Output</h2>
       <div class="kv"><span>SSID / IP</span><span id="wifiInfo">-</span></div>
       <div class="kv"><span>mDNS Host</span><span id="mdnsInfo">-</span></div>
       <div class="kv"><span>BLE Scan / Deduped</span><span id="scanInfo">-</span></div>
       <div class="kv"><span>OBC Packets / Apps</span><strong id="obcSent">0 / 0</strong></div>
+      <div class="kv"><span>BLE HID Keyboard</span><strong id="hidInfo">Disabled</strong></div>
       <div id="obcClients" style="margin-top:6px;font-size:12px;color:var(--mut)">No app connected</div>
       <div id="sleepBanner" style="display:none;margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(210,153,34,.14);color:#e3b341;font-size:12px"></div>
       <div class="row">
-        <select id="modeSel">
+        <span style="font-size:12px;color:var(--mut)">Output Mode:</span>
+        <select id="outModeSel" style="flex:1;min-width:190px">
+          <option value="0">OpenBikeControl (Wi-Fi)</option>
+          <option value="1">Bluetooth Keyboard (BLE HID)</option>
+          <option value="2">Both (OBC + BLE HID)</option>
+        </select>
+      </div>
+      <div class="row">
+        <span style="font-size:12px;color:var(--mut)">BLE Pucks:</span>
+        <select id="modeSel" style="flex:1;min-width:190px">
           <option value="0">Dual Concurrent (0x0B + 0x0A, per-puck)</option>
           <option value="1">Left Only (0x0B &mdash; relays both pucks)</option>
           <option value="2">Right Only (0x0A &mdash; right buttons only)</option>
@@ -99,6 +109,25 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
         <label><input type="checkbox" id="kaChk"> 25s Keep-Alive</label>
         <label><input type="checkbox" id="ledChk"> Board LED</label>
         <label><input type="checkbox" id="rideSlpChk"> Ride-Linked Sleep (60s)</label>
+      </div>
+      <div class="row">
+        <span style="font-size:12px;color:var(--mut)">LED HW:</span>
+        <select id="ledPresetSel" onchange="applyLedPreset()">
+          <option value="21,0">Waveshare S3-Zero (21, RGB)</option>
+          <option value="48,1">ESP32-S3-DevKitC (48, GRB)</option>
+          <option value="38,1">Generic S3 Board (38, GRB)</option>
+          <option value="-1,0">No RGB LED (-1)</option>
+          <option value="custom">Custom...</option>
+        </select>
+        <input type="number" id="ledPinInp" min="-1" max="48" style="width:68px" title="WS2812 GPIO (-1 = Disabled)">
+        <select id="ledOrdSel">
+          <option value="0">RGB</option>
+          <option value="1">GRB</option>
+          <option value="2">BGR</option>
+          <option value="3">BRG</option>
+          <option value="4">RBG</option>
+          <option value="5">GBR</option>
+        </select>
       </div>
       <div class="row">
         <span style="font-size:12px;color:var(--mut)">Idle Auto-Sleep:</span>
@@ -111,6 +140,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
         </select>
         <button class="primary sm" onclick="saveBleCfg()">Apply Config</button>
       </div>
+      <div id="cfgMsg" style="font-size:12px;color:var(--mut);margin-top:4px"></div>
       <div class="row">
         <button class="sm" onclick="post('/api/ble_sleep?mode=cooldown')">Sleep Pucks (3.5m)</button>
         <button class="sm ghost" onclick="post('/api/ble_sleep?mode=pause')">Pause BLE</button>
@@ -215,20 +245,23 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
     <div class="card">
       <h2>Button Mapping (Persisted in NVS)
         <span>
-          <button class="sm ghost" onclick="applyPreset('default')">Default</button>
+          <button class="sm ghost" onclick="applyPreset('mywhoosh_obc')">MyWhoosh (OBC)</button>
+          <button class="sm ghost" onclick="applyPreset('zwift_kb')">Zwift Keyboard</button>
+          <button class="sm ghost" onclick="applyPreset('rouvy_kb')">Rouvy</button>
+          <button class="sm ghost" onclick="applyPreset('media')">Media / Spotify</button>
           <button class="sm ghost" onclick="applyPreset('swap_shift')">Swap +/-</button>
           <button class="sm ghost" onclick="applyPreset('right_emergency')">Right Emergency</button>
         </span>
       </h2>
       <div class="tbl-wrap">
         <table>
-          <thead><tr><th>Click Button</th><th>OBC Action</th></tr></thead>
+          <thead><tr><th>Click Button</th><th>OBC Action</th><th>BLE HID Key</th></tr></thead>
           <tbody id="mapBody"></tbody>
         </table>
       </div>
       <div class="row">
         <button class="primary sm" onclick="saveMap()">Save Mapping</button>
-        <button class="sm ghost" onclick="applyPreset('default')">Reset Defaults</button>
+        <button class="sm ghost" onclick="applyPreset('mywhoosh_obc')">Reset Defaults</button>
       </div>
     </div>
 
@@ -284,15 +317,25 @@ const OBC_OPTS = [
   [18,"LEFT"],[19,"RIGHT"],[20,"SELECT"],[21,"BACK"],[22,"MENU"],
   [23,"HOME"],[24,"STEER_LEFT"],[25,"STEER_RIGHT"],[64,"CAMERA"],[68,"HUD"]
 ];
+const HID_OPTS = [
+  [0,"NONE"],[1,"+ (Shift+=)"],[2,"="],[3,"-"],[4,". (Period)"],[5,", (Comma)"],
+  [6,"I"],[7,"K"],[8,"UP"],[9,"DOWN"],[10,"LEFT"],[11,"RIGHT"],
+  [12,"SPACE"],[13,"ENTER"],[14,"ESC"],[15,"TAB"],[16,"C"],[17,"M"],
+  [18,"H"],[19,"1"],[20,"3"],[21,"G"],[22,"F10"],[23,"KP +"],[24,"KP -"],
+  [25,"VOL_UP"],[26,"VOL_DOWN"],[27,"MUTE"],[28,"PLAY_PAUSE"],
+  [29,"NEXT_TRACK"],[30,"PREV_TRACK"],[31,"TV_MENU"]
+];
 const BITS = [
   [12,"SHIFT_R (+)"],[8,"SHIFT_L (-)"],[0,"LEFT"],[2,"RIGHT"],
   [1,"UP"],[3,"DOWN"],[4,"A"],[5,"B"],[6,"Y"],[7,"Z"]
 ];
 let cfgInitialized = false;
 let liveMap = {};
+let liveHidMap = {};
 let lastSeenSeq = -1;
-let curFwVer = 'v1.0.1';
+let curFwVer = 'v1.1.0';
 const OBC_NAME_MAP = Object.fromEntries(OBC_OPTS);
+const HID_NAME_MAP = Object.fromEntries(HID_OPTS);
 
 function cmpSemver(a, b){
   const pa = String(a||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);
@@ -352,7 +395,7 @@ async function checkUpdates(){
       box.appendChild(notes);
     }
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
-    const binAsset = assets.find(a => a && typeof a.name === 'string' && a.name.endsWith('.bin'));
+    const binAsset = assets.find(a => a && typeof a.name === 'string' && a.name.endsWith('.bin') && !a.name.includes('merged'));
     const linkRow = document.createElement('div');
     linkRow.style.marginTop = '6px';
     const a = document.createElement('a');
@@ -371,8 +414,7 @@ async function checkUpdates(){
 function clickSvg(bit){
   const el = document.querySelector(`.cbtn[data-bit="${bit}"]`);
   if(el){ el.classList.add('lit'); setTimeout(()=>el.classList.remove('lit'), 220); }
-  const obcId = liveMap[String(bit)];
-  if(obcId && obcId > 0) testBtn(obcId);
+  post('/api/test_btn?bit=' + bit);
 }
 
 async function pollLive(){
@@ -387,8 +429,9 @@ async function pollLive(){
       const el = document.querySelector(`.cbtn[data-bit="${bit}"]`);
       if(el) el.classList.toggle('lit', isLit);
       if(isLit){
-        const act = OBC_NAME_MAP[liveMap[String(bit)]] || 'NONE';
-        active.push(`${label} -> ${act}`);
+        const obcAct = OBC_NAME_MAP[liveMap[String(bit)]] || 'NONE';
+        const hidAct = HID_NAME_MAP[liveHidMap[String(bit)]] || 'NONE';
+        active.push(`${label} -> ${obcAct} / ${hidAct}`);
       }
     }
     const ro = document.getElementById('liveReadout');
@@ -402,13 +445,14 @@ async function pollLive(){
   finally{ setTimeout(pollLive, 120); }
 }
 
-function buildMapTable(curMap){
+function buildMapTable(curMap, curHid){
   const tb = document.getElementById('mapBody');
   if(!tb.children.length){
+    const obcOpts = OBC_OPTS.map(([v,n])=>`<option value="${v}">${n}</option>`).join('');
+    const hidOpts = HID_OPTS.map(([v,n])=>`<option value="${v}">${n}</option>`).join('');
     for(const [bit,label] of BITS){
       const tr = document.createElement('tr');
-      const opts = OBC_OPTS.map(([v,n])=>`<option value="${v}">${n}</option>`).join('');
-      tr.innerHTML = `<td><code>${label}</code></td><td><select id="m_${bit}">${opts}</select></td>`;
+      tr.innerHTML = `<td><code>${label}</code></td><td><select id="m_${bit}">${obcOpts}</select></td><td><select id="h_${bit}">${hidOpts}</select></td>`;
       tb.appendChild(tr);
     }
   }
@@ -416,6 +460,8 @@ function buildMapTable(curMap){
     for(const [bit] of BITS){
       const el = document.getElementById('m_'+bit);
       if(el && curMap[String(bit)] !== undefined) el.value = String(curMap[String(bit)]);
+      const hel = document.getElementById('h_'+bit);
+      if(hel && curHid && curHid[String(bit)] !== undefined) hel.value = String(curHid[String(bit)]);
     }
   }
 }
@@ -445,18 +491,38 @@ async function post(url){
   await fetch(url,{method:'POST'});
   refresh();
 }
+function applyLedPreset(){
+  const v = document.getElementById('ledPresetSel').value;
+  if(v === 'custom') return;
+  const [pin, ord] = v.split(',');
+  document.getElementById('ledPinInp').value = pin;
+  document.getElementById('ledOrdSel').value = ord;
+}
 function testBtn(obcId){ post('/api/test_btn?obc='+obcId); }
-function saveBleCfg(){
+async function saveBleCfg(){
+  const om = document.getElementById('outModeSel').value;
   const m = document.getElementById('modeSel').value;
   const k = document.getElementById('kaChk').checked ? 1 : 0;
   const l = document.getElementById('ledChk').checked ? 1 : 0;
+  const lp = document.getElementById('ledPinInp').value;
+  const lo = document.getElementById('ledOrdSel').value;
   const r = document.getElementById('rideSlpChk').checked ? 1 : 0;
   const i = document.getElementById('idleSlpSel').value;
+  const msg = document.getElementById('cfgMsg');
   cfgInitialized = false;
-  post(`/api/config?mode=${m}&ka=${k}&led=${l}&ride_sleep=${r}&idle_sleep=${i}`);
+  const resp = await fetch(`/api/config?out_mode=${om}&mode=${m}&ka=${k}&led=${l}&led_pin=${lp}&led_order=${lo}&ride_sleep=${r}&idle_sleep=${i}`, {method:'POST'});
+  const data = await resp.json().catch(()=>({}));
+  if(data.rebooting){
+    msg.textContent = 'Output mode changed — rebooting ESP32... reloading in 6s';
+    setTimeout(()=>location.reload(), 6000);
+  }else{
+    msg.textContent = 'Saved.';
+    setTimeout(()=>{ if(msg.textContent==='Saved.') msg.textContent=''; }, 2500);
+    refresh();
+  }
 }
 function saveMap(){
-  const qs = BITS.map(([bit])=>`map_${bit}=`+document.getElementById('m_'+bit).value).join('&');
+  const qs = BITS.map(([bit])=>`map_${bit}=${document.getElementById('m_'+bit).value}&hid_${bit}=${document.getElementById('h_'+bit).value}`).join('&');
   cfgInitialized = false;
   post('/api/config?'+qs);
 }
@@ -545,14 +611,14 @@ async function refresh(){
     }else if(d.ble.paused){
       badge.className='pill mut';
       badge.textContent = d.ble.resume_in_s > 0 ? `SLEEPING (${d.ble.resume_in_s}s)` : 'BLE PAUSED';
-    }else if(d.ble.connected_count > 0 && d.obc.clients.length > 0){
+    }else if(d.ble.connected_count > 0 && ((d.obc.enabled && d.obc.clients.length > 0) || (d.hid && d.hid.connected))){
       badge.className='pill ok'; badge.textContent=`BRIDGED (${d.ble.connected_count} PUCK${d.ble.connected_count>1?'S':''})`;
     }else if(d.ble.connected_count > 0){
       badge.className='pill warn'; badge.textContent=`${d.ble.connected_count} PUCK${d.ble.connected_count>1?'S':''} CONNECTED`;
     }else{
       badge.className='pill bad'; badge.textContent='SCANNING BLE';
     }
-    curFwVer = d.fw_version || 'v1.0.1';
+    curFwVer = d.fw_version || 'v1.1.0';
     document.getElementById('fwBadge').textContent = curFwVer;
     const apBan = document.getElementById('apBanner');
     apBan.style.display = d.wifi.ap_mode ? 'block' : 'none';
@@ -586,20 +652,32 @@ async function refresh(){
     }
 
     document.getElementById('wifiInfo').textContent = `${d.wifi.ssid} (${d.wifi.ip})`;
-    document.getElementById('mdnsInfo').textContent = `${d.wifi.mdns}:36867`;
+    document.getElementById('mdnsInfo').textContent = d.obc.enabled ? `${d.wifi.mdns}:36867` : `${d.wifi.mdns}:80 (OBC off)`;
     document.getElementById('scanInfo').textContent = `${d.ble.scan_mode} / ${d.ble.deduped}`;
-    document.getElementById('obcSent').textContent = `${d.obc.packets_sent} / ${d.obc.clients.length}`;
-    document.getElementById('obcClients').innerHTML = d.obc.clients.length
-      ? d.obc.clients.map(c=>`<code>${c.app_id} v${c.version}</code> from ${c.ip} (pings: ${c.pings})`).join('<br>')
-      : 'Waiting for OpenBikeControl app on port 36867...';
+    document.getElementById('obcSent').textContent = d.obc.enabled ? `${d.obc.packets_sent} / ${d.obc.clients.length}` : 'Disabled';
+    document.getElementById('hidInfo').textContent = (d.hid && d.hid.enabled)
+      ? (d.hid.connected ? `Connected (${d.hid.peer}, ${d.hid.packets_sent} tx)` : `${d.hid.advertising ? 'Advertising' : 'Idle'} "${d.hid.name}" (${d.hid.packets_sent} tx)`)
+      : 'Disabled';
+    document.getElementById('obcClients').innerHTML = !d.obc.enabled
+      ? 'OpenBikeControl server off (Bluetooth HID mode active).'
+      : (d.obc.clients.length
+          ? d.obc.clients.map(c=>`<code>${c.app_id} v${c.version}</code> from ${c.ip} (pings: ${c.pings})`).join('<br>')
+          : 'Waiting for OpenBikeControl app on port 36867...');
 
-    buildMapTable(d.map);
+    buildMapTable(d.map, d.hid_map);
     liveMap = d.map;
+    liveHidMap = d.hid_map || {};
     lastSeenSeq = d.events.length ? d.events[0].seq : 0;
     if(!cfgInitialized){
+      document.getElementById('outModeSel').value = String(d.output_mode_id || 0);
       document.getElementById('modeSel').value = String(d.ble.mode_id);
       document.getElementById('kaChk').checked = !!d.ble.ka_enabled;
       document.getElementById('ledChk').checked = !!d.led_enabled;
+      document.getElementById('ledPinInp').value = String(d.led_pin !== undefined ? d.led_pin : 21);
+      document.getElementById('ledOrdSel').value = String(d.led_order !== undefined ? d.led_order : 0);
+      const lpKey = `${d.led_pin},${d.led_order}`;
+      const lpSel = document.getElementById('ledPresetSel');
+      lpSel.value = ['21,0','48,1','38,1','-1,0'].includes(lpKey) ? lpKey : 'custom';
       document.getElementById('rideSlpChk').checked = !!d.ble.ride_sleep;
       document.getElementById('idleSlpSel').value = String(d.ble.idle_sleep_min);
       if(d.gh_repo) document.getElementById('ghRepoInp').value = d.gh_repo;
