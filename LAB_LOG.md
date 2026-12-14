@@ -121,6 +121,6 @@ See [docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md) for the distilled protocol 
   - NVS-persisted **Board LED On/Off** toggle, **Low-Battery Warning** (`<= 20%`), **One-Click Mapping Presets** (`Default`, `Swap +/-`, `Right Emergency`), scrollable responsive tables, thickened handlebar SVG with green BLE-connected LED pills, and **Browser Wi-Fi OTA** (`POST /update` and `POST /api/ota`).
 - **Verification & Release (`v1.0.0`):**
   - Caught & fixed `uint32_t` timestamp underflow in `manageAutoSleep()`.
-  - Compiled cleanly at `1,200,242` B (`59%` of 2 MB OTA slot), `59,008` B RAM (`18%`).
-  - Flashed live over Wi-Fi OTA (`app1` -> `app0`), verified `GET /` (`200 OK`, `24,765 B`), `/api/status` (`fw_version: "v1.0.0"`, `ota_part: "app0"`, `mdns: "openclick-bridge.local"`), and `mock_obc_client.py` mDNS discovery + `AppInfo` + `0x00` ping replies.
-  - Exported credential-free release binary `dist/openclick-bridge-v1.0.0-esp32s3.bin`.
+  - Compiled cleanly at `1,204,962` B (`59%` of 2 MB OTA slot), `59,072` B RAM (`18%`).
+  - Verified client-side GitHub Release update checker (`gh_repo` NVS setting defaulting to `joshhills/openclick-bridge`) and live `POST /update` OTA (`app0` -> `app1`), `GET /` (`200 OK`, `28,526 B`), `/api/status` (`fw_version: "v1.0.0"`, `ota_part: "app1"`, `mdns: "openclick-bridge.local"`), and `mock_obc_client.py` mDNS discovery + `AppInfo` + `0x00` ping replies.
+  - Exported credential-free release binary `dist/openclick-bridge-v1.0.0-esp32s3.bin` (`YOUR_WIFI_SSID` placeholder verified).

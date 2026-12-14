@@ -195,6 +195,7 @@ static bool          g_kaEnabled         = true;
 static bool          g_ledEnabled        = true;
 static uint8_t       g_idleSleepMin      = 10;
 static bool          g_rideLinkedSleep   = true;
+static char          g_ghRepo[64]        = "joshhills/openclick-bridge";
 static uint8_t       g_btnMap[16]        = {};
 
 static PuckSlot      g_pucks[2]          = {};
@@ -449,6 +450,23 @@ static void resetDefaultMap() {
     memcpy(g_btnMap, DEFAULT_BTN_MAP, sizeof(g_btnMap));
 }
 
+static bool isValidRepoSlug(const String& s) {
+    if (s.length() < 3 || s.length() >= sizeof(g_ghRepo)) return false;
+    int slashIdx = -1;
+    for (unsigned int i = 0; i < s.length(); ++i) {
+        char c = s[i];
+        if (c == '/') {
+            if (slashIdx >= 0 || i == 0 || i == s.length() - 1) return false;
+            slashIdx = (int)i;
+        } else {
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+            if (!ok) return false;
+        }
+    }
+    return slashIdx > 0;
+}
+
 static void applyPreset(const String& preset) {
     resetDefaultMap();
     if (preset == "swap_shift") {
@@ -478,6 +496,11 @@ static void loadConfig() {
     if (slp == 0 || slp == 5 || slp == 10 || slp == 15 || slp == 30) {
         g_idleSleepMin = slp;
     }
+    String repo = g_prefs.getString("ghrepo", "joshhills/openclick-bridge");
+    if (isValidRepoSlug(repo)) {
+        strncpy(g_ghRepo, repo.c_str(), sizeof(g_ghRepo) - 1);
+        g_ghRepo[sizeof(g_ghRepo) - 1] = '\0';
+    }
 
     uint8_t stored[16];
     if (g_prefs.getBytesLength("btnmap") == sizeof(stored)) {
@@ -498,6 +521,7 @@ static void saveConfig() {
     g_prefs.putBool("led", g_ledEnabled);
     g_prefs.putBool("rideslp", g_rideLinkedSleep);
     g_prefs.putUChar("idleslp", g_idleSleepMin);
+    g_prefs.putString("ghrepo", g_ghRepo);
     g_prefs.putBytes("btnmap", g_btnMap, sizeof(g_btnMap));
     g_prefs.end();
 }
@@ -1313,6 +1337,8 @@ static void handleHttpStatus() {
     jsonEscapeAppend(j, FW_VERSION);
     j += "\",\"ota_part\":\"";
     jsonEscapeAppend(j, partLabel);
+    j += "\",\"gh_repo\":\"";
+    jsonEscapeAppend(j, g_ghRepo);
     j += "\",\"free_heap\":";
     j += String(ESP.getFreeHeap());
     j += ",\"led_enabled\":";
@@ -1447,6 +1473,14 @@ static void handleHttpConfig() {
     }
     if (g_httpServer.hasArg("preset")) {
         applyPreset(g_httpServer.arg("preset"));
+    }
+    if (g_httpServer.hasArg("gh_repo")) {
+        String repo = g_httpServer.arg("gh_repo");
+        repo.trim();
+        if (isValidRepoSlug(repo)) {
+            strncpy(g_ghRepo, repo.c_str(), sizeof(g_ghRepo) - 1);
+            g_ghRepo[sizeof(g_ghRepo) - 1] = '\0';
+        }
     }
     for (uint8_t bit = 0; bit < 16; ++bit) {
         String key = "map_" + String(bit);

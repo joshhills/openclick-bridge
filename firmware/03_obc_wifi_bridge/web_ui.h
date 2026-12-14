@@ -25,7 +25,8 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
   .bad{background:rgba(248,81,73,.2);color:#ff7b72}
   .mut{background:rgba(139,152,165,.18);color:#8b98a5}
   .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
-  button,select,input[type="file"]{background:#24303d;color:var(--txt);border:1px solid #38485a;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;max-width:100%}
+  button,select,input[type="file"],input[type="text"]{background:#24303d;color:var(--txt);border:1px solid #38485a;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;max-width:100%}
+  input[type="text"]{cursor:text}
   button:hover{border-color:var(--acc)}
   button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
   button.ghost{background:#151c24;border-color:#2e3a48}
@@ -48,7 +49,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>OpenClick Bridge <span id="fwBadge" class="pill mut">...</span> <span id="badge" class="pill warn">...</span></h1>
+  <h1>OpenClick Bridge <span id="fwBadge" class="pill mut">...</span> <span id="badge" class="pill warn">...</span> <a id="updBadge" class="pill ok" style="display:none;text-decoration:none" href="#otaCard"></a></h1>
   <div class="sub" id="sub">Loading telemetry...</div>
 
   <div class="grid">
@@ -241,9 +242,16 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="otaCard">
     <h2>Firmware &amp; Browser OTA Update <span id="otaMeta" style="text-transform:none;font-weight:500">-</span></h2>
     <div class="row" style="margin-top:0">
+      <span style="font-size:12px;color:var(--mut)">GitHub Repo:</span>
+      <input type="text" id="ghRepoInp" style="width:230px" placeholder="owner/repo">
+      <button class="sm ghost" onclick="saveGhRepo()">Save Repo</button>
+      <button class="sm" onclick="checkUpdates()">Check for Updates</button>
+    </div>
+    <div id="updBox" style="display:none;margin-top:8px;padding:8px 10px;border-radius:7px;background:#131a22;border:1px solid var(--line);font-size:12.5px"></div>
+    <div class="row">
       <input type="file" id="otaFile" accept=".bin">
       <button class="primary sm" onclick="uploadOta()">Upload &amp; Flash OTA</button>
       <span id="otaMsg" style="font-size:12px;color:var(--mut)"></span>
@@ -267,7 +275,82 @@ const BITS = [
 let cfgInitialized = false;
 let liveMap = {};
 let lastSeenSeq = -1;
+let curFwVer = 'v1.0.0';
 const OBC_NAME_MAP = Object.fromEntries(OBC_OPTS);
+
+function cmpSemver(a, b){
+  const pa = String(a||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);
+  const pb = String(b||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);
+  for(let i=0;i<3;i++){
+    if((pa[i]||0) !== (pb[i]||0)) return (pa[i]||0) - (pb[i]||0);
+  }
+  return 0;
+}
+
+function saveGhRepo(){
+  const val = document.getElementById('ghRepoInp').value.trim();
+  cfgInitialized = false;
+  post('/api/config?gh_repo=' + encodeURIComponent(val));
+}
+
+async function checkUpdates(){
+  const repo = document.getElementById('ghRepoInp').value.trim() || 'joshhills/openclick-bridge';
+  const box = document.getElementById('updBox');
+  const ub = document.getElementById('updBadge');
+  box.style.display = 'block';
+  box.textContent = `Checking github.com/${repo}/releases/latest ...`;
+  try{
+    const r = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      headers: {'Accept':'application/vnd.github+json'}
+    });
+    if(r.status === 404){
+      ub.style.display = 'none';
+      box.textContent = `No published releases found yet on github.com/${repo}.`;
+      return;
+    }
+    if(!r.ok){
+      box.textContent = `GitHub API returned HTTP ${r.status}.`;
+      return;
+    }
+    const rel = await r.json();
+    const tag = rel.tag_name || 'unknown';
+    const isNewer = cmpSemver(tag, curFwVer) > 0;
+    box.replaceChildren();
+    const hdr = document.createElement('div');
+    hdr.style.fontWeight = '600';
+    if(isNewer){
+      ub.textContent = `Update ${tag}`;
+      ub.style.display = 'inline-block';
+      hdr.style.color = '#56d364';
+      hdr.textContent = `New release available: ${tag} (current: ${curFwVer})`;
+    }else{
+      ub.style.display = 'none';
+      hdr.style.color = '#e6edf3';
+      hdr.textContent = `Up to date (${curFwVer}; latest release: ${tag})`;
+    }
+    box.appendChild(hdr);
+    if(rel.body){
+      const notes = document.createElement('pre');
+      notes.style.cssText = 'margin:6px 0;white-space:pre-wrap;font:12px/1.4 monospace;color:#8b98a5;max-height:120px;overflow:auto';
+      notes.textContent = rel.body.slice(0, 600);
+      box.appendChild(notes);
+    }
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    const binAsset = assets.find(a => a && typeof a.name === 'string' && a.name.endsWith('.bin'));
+    const linkRow = document.createElement('div');
+    linkRow.style.marginTop = '6px';
+    const a = document.createElement('a');
+    a.href = (binAsset && binAsset.browser_download_url) ? binAsset.browser_download_url : (rel.html_url || `https://github.com/${repo}/releases`);
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.color = '#38bdf8';
+    a.textContent = binAsset ? `Download ${binAsset.name} (then select below to flash via /update)` : `View ${tag} on GitHub`;
+    linkRow.appendChild(a);
+    box.appendChild(linkRow);
+  }catch(err){
+    box.textContent = 'Update check failed (offline or CORS blocked).';
+  }
+}
 
 function clickSvg(bit){
   const el = document.querySelector(`.cbtn[data-bit="${bit}"]`);
@@ -414,7 +497,8 @@ async function refresh(){
     }else{
       badge.className='pill bad'; badge.textContent='SCANNING BLE';
     }
-    document.getElementById('fwBadge').textContent = d.fw_version;
+    curFwVer = d.fw_version || 'v1.0.0';
+    document.getElementById('fwBadge').textContent = curFwVer;
     document.getElementById('sub').textContent =
       `Device: ${d.device_id} | Slot: ${d.ota_part} | Uptime: ${Math.floor(d.uptime_ms/1000)}s | Idle: ${d.ble.idle_s}s | RSSI: ${d.wifi.rssi} dBm`;
     document.getElementById('otaMeta').textContent =
@@ -450,6 +534,7 @@ async function refresh(){
       document.getElementById('ledChk').checked = !!d.led_enabled;
       document.getElementById('rideSlpChk').checked = !!d.ble.ride_sleep;
       document.getElementById('idleSlpSel').value = String(d.ble.idle_sleep_min);
+      if(d.gh_repo) document.getElementById('ghRepoInp').value = d.gh_repo;
       cfgInitialized = true;
     }
 
