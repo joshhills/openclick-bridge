@@ -48,6 +48,21 @@ See [docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md) for the distilled BLE and O
 
 ---
 
+## Verifying Release Binaries
+
+Official `.bin` releases are built on GitHub Actions with `SHA256SUMS.txt` and SLSA build provenance attestations. After downloading a release binary and `SHA256SUMS.txt`:
+
+```sh
+# Verify SHA-256 checksum
+shasum -a 256 -c SHA256SUMS.txt   # macOS
+# sha256sum -c SHA256SUMS.txt     # Linux
+
+# Verify GitHub SLSA build provenance attestation
+gh attestation verify openclick-bridge-v1.0.0-esp32s3.bin --repo joshhills/openclick-bridge
+```
+
+---
+
 ## Credits
 
 Built on protocol discoveries and open-source work from:
